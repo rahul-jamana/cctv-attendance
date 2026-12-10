@@ -1,0 +1,1335 @@
+"""Web dashboard for the InsightFace (buffalo_sc) face recognition attendance system.
+
+Provides an easy-to-test browser UI on top of the core helpers in
+``attendance_system.py`` supporting:
+- Browser webcam (``getUserMedia``) with real-time canvas bounding boxes
+- Direct Python webcam fallback (``cv2.VideoCapture(0)`` MJPEG stream)
+- Photo upload testing for multi-face recognition or quick enrollment
+- Live enrollment progress, tunable threshold/anti-flicker sliders, and CSV export
+
+Run locally with:
+    .venv\\Scripts\\python.exe web_app.py
+Then open http://127.0.0.1:8000 in your browser.
+"""
+
+from __future__ import annotations
+
+import csv
+import os
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import asynccontextmanager
+from typing import Annotated
+
+import cv2
+import numpy as np
+import uvicorn
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+import attendance_system as core
+
+
+class SettingsPayload(BaseModel):
+    """Runtime threshold and anti-flicker settings sent from the UI."""
+
+    threshold: float = Field(
+        default=core.SIMILARITY_THRESHOLD, ge=0.10, le=0.90
+    )
+    consecutive_required: int = Field(
+        default=core.CONSECUTIVE_FRAMES_REQUIRED, ge=1, le=10
+    )
+
+
+class AttendanceWebState:
+    """Thread-safe shared state for the web attendance session."""
+
+    def __init__(
+        self,
+        embeddings_path: str = core.EMBEDDINGS_FILE,
+        attendance_path: str = core.ATTENDANCE_FILE,
+    ) -> None:
+        self.lock = threading.Lock()
+        self.face_app = None
+        self.embeddings_path = embeddings_path
+        self.attendance_path = attendance_path
+        self.threshold = core.SIMILARITY_THRESHOLD
+        self.consecutive_required = core.CONSECUTIVE_FRAMES_REQUIRED
+        self.session_logged: set[str] = set()
+        self.consecutive_counts: dict[str, int] = {}
+        self.enroll_buffers: dict[str, list[np.ndarray]] = {}
+        self.server_cam_stop = threading.Event()
+        self.server_cam_active = False
+
+    def get_face_app(self):
+        """Lazily initialize InsightFace once so tests and server share it."""
+        with self.lock:
+            if self.face_app is None:
+                self.face_app = core.create_face_app()
+            return self.face_app
+
+
+state = AttendanceWebState()
+
+
+def _read_attendance_rows(filepath: str) -> list[dict[str, str]]:
+    """Read logged attendance entries from ``attendance.csv``."""
+    if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
+        return []
+    rows: list[dict[str, str]] = []
+    with open(filepath, mode="r", newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            name = (row.get("Name") or "").strip()
+            date = (row.get("Date") or "").strip()
+            timestamp = (row.get("Time") or "").strip()
+            if name:
+                rows.append({"name": name, "date": date, "time": timestamp})
+    return list(reversed(rows))
+
+
+def _decode_uploaded_image(raw_bytes: bytes) -> np.ndarray:
+    """Decode an uploaded JPEG/PNG image buffer into an OpenCV BGR array."""
+    arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+    frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if frame is None:
+        raise HTTPException(status_code=400, detail="Invalid image file.")
+    return frame
+
+
+def _snapshot_state() -> dict[str, object]:
+    """Return a JSON-serializable snapshot of enrolled DB and session log."""
+    with state.lock:
+        db = core.load_embeddings(state.embeddings_path)
+        return {
+            "enrolled": sorted(db.keys()),
+            "session_logged": sorted(state.session_logged),
+            "attendance_rows": _read_attendance_rows(state.attendance_path),
+            "threshold": round(state.threshold, 2),
+            "consecutive_required": state.consecutive_required,
+            "model_pack": core.MODEL_PACK,
+            "server_camera_active": state.server_cam_active,
+        }
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Preload buffalo_sc on CPU when the web server starts."""
+    state.get_face_app()
+    yield
+    state.server_cam_stop.set()
+
+
+app = FastAPI(title="Face Recognition Attendance Web App", lifespan=lifespan)
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> HTMLResponse:
+    """Serve the interactive single-page web UI."""
+    return HTMLResponse(content=WEB_UI_HTML)
+
+
+@app.get("/api/state")
+def get_state() -> dict[str, object]:
+    """Return enrolled profiles, attendance logs, and current parameters."""
+    return _snapshot_state()
+
+
+@app.post("/api/settings")
+def update_settings(payload: SettingsPayload) -> dict[str, object]:
+    """Update cosine similarity threshold and consecutive-frame requirement."""
+    with state.lock:
+        state.threshold = float(payload.threshold)
+        state.consecutive_required = int(payload.consecutive_required)
+    return _snapshot_state()
+
+
+@app.post("/api/session/reset")
+def reset_session(clear_csv: bool = Query(default=False)) -> dict[str, object]:
+    """Reset the in-memory session deduplication set (and optionally CSV)."""
+    with state.lock:
+        state.session_logged.clear()
+        state.consecutive_counts.clear()
+        if clear_csv and os.path.exists(state.attendance_path):
+            os.remove(state.attendance_path)
+    return _snapshot_state()
+
+
+@app.delete("/api/enrolled/{name}")
+def delete_enrolled(name: str) -> dict[str, object]:
+    """Remove an enrolled person from ``embeddings.pkl``."""
+    clean_name = name.strip()
+    with state.lock:
+        db = core.load_embeddings(state.embeddings_path)
+        if clean_name not in db:
+            raise HTTPException(
+                status_code=404, detail=f"'{clean_name}' is not enrolled."
+            )
+        del db[clean_name]
+        core.save_embeddings(db, state.embeddings_path)
+        state.consecutive_counts.pop(clean_name, None)
+        state.session_logged.discard(clean_name)
+    return _snapshot_state()
+
+
+@app.get("/api/attendance/csv")
+def download_csv() -> PlainTextResponse:
+    """Download ``attendance.csv`` directly from the web UI."""
+    if os.path.exists(state.attendance_path):
+        with open(state.attendance_path, "r", encoding="utf-8") as f:
+            content = f.read()
+    else:
+        content = "Name,Date,Time\n"
+    return PlainTextResponse(
+        content=content,
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": 'attachment; filename="attendance.csv"'
+        },
+    )
+
+
+@app.post("/api/enroll/cancel")
+def cancel_enrollment() -> dict[str, str]:
+    """Discard any buffered enrollment frames."""
+    with state.lock:
+        state.enroll_buffers.clear()
+    return {"status": "cancelled"}
+
+
+@app.post("/api/enroll/frame")
+async def enroll_frame(
+    name: Annotated[str, Form()],
+    file: Annotated[UploadFile, File()],
+    target_frames: Annotated[int, Form()] = core.ENROLL_FRAME_COUNT,
+    reset: Annotated[bool, Form()] = False,
+) -> dict[str, object]:
+    """Process one enrollment frame for ``name`` and save when complete."""
+    clean_name = name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Name cannot be empty.")
+
+    target_frames = max(1, min(30, int(target_frames)))
+    raw = await file.read()
+    frame = _decode_uploaded_image(raw)
+    face_app = state.get_face_app()
+
+    with state.lock:
+        if reset:
+            state.enroll_buffers[clean_name] = []
+
+        buf = state.enroll_buffers.setdefault(clean_name, [])
+        faces = face_app.get(frame)
+        height, width = frame.shape[:2]
+
+        if not faces:
+            return {
+                "status": "no_face",
+                "name": clean_name,
+                "captured": len(buf),
+                "target": target_frames,
+                "frame_width": width,
+                "frame_height": height,
+                "bbox": None,
+            }
+
+        largest_face = max(faces, key=core._bbox_area)
+        emb = core._extract_embedding(largest_face)
+        bbox = list(core._clamp_bbox(largest_face.bbox, frame.shape))
+        if emb is not None:
+            buf.append(emb)
+
+        captured = len(buf)
+        if captured < target_frames:
+            return {
+                "status": "capturing",
+                "name": clean_name,
+                "captured": captured,
+                "target": target_frames,
+                "frame_width": width,
+                "frame_height": height,
+                "bbox": bbox,
+            }
+
+        template = core.average_normalized_embedding(buf)
+        state.enroll_buffers.pop(clean_name, None)
+        if template is None:
+            raise HTTPException(
+                status_code=422, detail="Failed to compute face embedding."
+            )
+
+        db = core.load_embeddings(state.embeddings_path)
+        db[clean_name] = template
+        core.save_embeddings(db, state.embeddings_path)
+
+        return {
+            "status": "complete",
+            "name": clean_name,
+            "captured": captured,
+            "target": target_frames,
+            "frame_width": width,
+            "frame_height": height,
+            "bbox": bbox,
+            "enrolled": sorted(db.keys()),
+        }
+
+
+@app.post("/api/attendance/frame")
+async def attendance_frame(
+    file: Annotated[UploadFile, File()],
+) -> dict[str, object]:
+    """Detect and recognize all faces in one uploaded or webcam frame."""
+    raw = await file.read()
+    frame = _decode_uploaded_image(raw)
+    height, width = frame.shape[:2]
+    face_app = state.get_face_app()
+
+    with state.lock:
+        db = core.load_embeddings(state.embeddings_path)
+        if not db:
+            faces = face_app.get(frame)
+            detections = [
+                {
+                    "bbox": list(core._clamp_bbox(face.bbox, frame.shape)),
+                    "name": "Unknown (No profiles enrolled)",
+                    "score": 0.0,
+                    "streak": 0,
+                    "marked": False,
+                }
+                for face in (faces or [])
+            ]
+            return {
+                "status": "empty_db",
+                "frame_width": width,
+                "frame_height": height,
+                "detections": detections,
+                "newly_marked": [],
+                "consecutive_required": state.consecutive_required,
+                "session_logged": sorted(state.session_logged),
+                "attendance_rows": _read_attendance_rows(state.attendance_path),
+            }
+
+        detections, newly_marked = core.process_attendance_frame(
+            frame=frame,
+            face_app=face_app,
+            db=db,
+            consecutive_counts=state.consecutive_counts,
+            session_logged=state.session_logged,
+            threshold=state.threshold,
+            consecutive_required=state.consecutive_required,
+            attendance_path=state.attendance_path,
+        )
+        serializable_dets = [
+            {
+                "bbox": list(det["bbox"]),  # type: ignore[arg-type]
+                "name": det["name"],
+                "score": det["score"],
+                "streak": det["streak"],
+                "marked": det["marked"],
+            }
+            for det in detections
+        ]
+        return {
+            "status": "ok",
+            "frame_width": width,
+            "frame_height": height,
+            "detections": serializable_dets,
+            "newly_marked": newly_marked,
+            "consecutive_required": state.consecutive_required,
+            "session_logged": sorted(state.session_logged),
+            "attendance_rows": _read_attendance_rows(state.attendance_path),
+        }
+
+
+def _server_mjpeg_generator(
+    mode: str,
+    enroll_name: str,
+    target_frames: int,
+) -> Iterator[bytes]:
+    """Stream annotated frames directly from Python's ``VideoCapture(0)``."""
+    face_app = state.get_face_app()
+    # Wait briefly if a prior stream is still releasing the Windows camera handle.
+    for _ in range(30):
+        if not state.server_cam_active:
+            break
+        time.sleep(0.05)
+
+    state.server_cam_stop.clear()
+    state.server_cam_active = True
+
+    try:
+        cap = core._open_webcam(core.WEBCAM_INDEX)
+    except RuntimeError as exc:
+        state.server_cam_active = False
+        err_img = np.zeros((360, 640, 3), dtype=np.uint8)
+        core._draw_label(err_img, str(exc)[:60], (20, 180), (0, 0, 255), 0.65)
+        ok, buf = cv2.imencode(".jpg", err_img)
+        if ok:
+            yield (
+                b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+                + buf.tobytes()
+                + b"\r\n"
+            )
+        return
+
+    current_mode = mode
+    clean_name = enroll_name.strip()
+    captured_embs: list[np.ndarray] = []
+
+    try:
+        while not state.server_cam_stop.is_set():
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                time.sleep(0.03)
+                continue
+
+            with state.lock:
+                if current_mode == "enroll" and clean_name:
+                    faces = face_app.get(frame)
+                    if not faces:
+                        core._draw_label(
+                            frame,
+                            "No face detected - look at camera",
+                            (20, 35),
+                            (0, 0, 255),
+                            0.7,
+                        )
+                    else:
+                        largest = max(faces, key=core._bbox_area)
+                        emb = core._extract_embedding(largest)
+                        if emb is not None:
+                            captured_embs.append(emb)
+                            x1, y1, x2, y2 = core._clamp_bbox(
+                                largest.bbox, frame.shape
+                            )
+                            cv2.rectangle(
+                                frame, (x1, y1), (x2, y2), (0, 255, 0), 2
+                            )
+                        core._draw_label(
+                            frame,
+                            f"Enrolling {clean_name}: "
+                            f"{len(captured_embs)}/{target_frames}",
+                            (20, 35),
+                            (0, 255, 0),
+                            0.8,
+                        )
+                    if len(captured_embs) >= target_frames:
+                        template = core.average_normalized_embedding(
+                            captured_embs
+                        )
+                        if template is not None:
+                            db = core.load_embeddings(state.embeddings_path)
+                            db[clean_name] = template
+                            core.save_embeddings(db, state.embeddings_path)
+                        captured_embs.clear()
+                        current_mode = "attendance"
+                else:
+                    db = core.load_embeddings(state.embeddings_path)
+                    if not db:
+                        core._draw_label(
+                            frame,
+                            "No enrolled faces yet - enter a name & Enroll",
+                            (20, 35),
+                            (0, 200, 255),
+                            0.65,
+                        )
+                    else:
+                        detections, _ = core.process_attendance_frame(
+                            frame=frame,
+                            face_app=face_app,
+                            db=db,
+                            consecutive_counts=state.consecutive_counts,
+                            session_logged=state.session_logged,
+                            threshold=state.threshold,
+                            consecutive_required=state.consecutive_required,
+                            attendance_path=state.attendance_path,
+                        )
+                        core.annotate_attendance_frame(
+                            frame=frame,
+                            detections=detections,
+                            enrolled_count=len(db),
+                            marked_count=len(state.session_logged),
+                            consecutive_required=state.consecutive_required,
+                            hud_hint="Server Camera",
+                        )
+
+            ok, encoded = cv2.imencode(
+                ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 82]
+            )
+            if ok:
+                yield (
+                    b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
+                    + encoded.tobytes()
+                    + b"\r\n"
+                )
+            time.sleep(0.02)
+    finally:
+        cap.release()
+        state.server_cam_active = False
+
+
+@app.get("/api/server_camera/stream")
+def server_camera_stream(
+    mode: str = Query(default="attendance"),
+    name: str = Query(default=""),
+    target_frames: int = Query(default=core.ENROLL_FRAME_COUNT, ge=1, le=30),
+) -> StreamingResponse:
+    """MJPEG live stream using Python's local OpenCV webcam."""
+    return StreamingResponse(
+        _server_mjpeg_generator(mode, name, target_frames),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+    )
+
+
+@app.post("/api/server_camera/stop")
+def stop_server_camera() -> dict[str, bool]:
+    """Stop the server-side OpenCV webcam stream and release camera 0."""
+    state.server_cam_stop.set()
+    return {"stopped": True}
+
+
+WEB_UI_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Face Recognition Attendance System</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --panel: #111827;
+      --panel-alt: #1f2937;
+      --border: #283548;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    .container {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 20px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 20px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    h1 {
+      margin: 0;
+      font-size: 1.4rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      color: var(--muted);
+      font-size: 0.88rem;
+      margin-top: 2px;
+    }
+    .pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .pill {
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 0.82rem;
+      font-weight: 600;
+    }
+    .pill.accent { color: var(--accent); border-color: rgba(56,189,248,.35); }
+    .pill.green { color: var(--green); border-color: rgba(34,197,94,.35); }
+
+    .layout {
+      display: grid;
+      grid-template-columns: 1.55fr 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+    @media (max-width: 960px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+    }
+    .card h2 {
+      margin: 0 0 12px 0;
+      font-size: 1rem;
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    button, .file-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, transform 0.05s;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    button:hover, .file-btn:hover {
+      background: #2b384c;
+      border-color: #3f526d;
+    }
+    button:active { transform: translateY(1px); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary {
+      background: #0284c7;
+      border-color: #0ea5e9;
+      color: #fff;
+    }
+    .btn-primary:hover { background: #0369a1; }
+    .btn-green {
+      background: #15803d;
+      border-color: #22c55e;
+      color: #fff;
+    }
+    .btn-green:hover { background: #166534; }
+    .btn-danger {
+      background: #991b1b;
+      border-color: #ef4444;
+      color: #fff;
+    }
+    .btn-danger:hover { background: #7f1d1d; }
+
+    .stage-wrap {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      background: #050811;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #webcamVideo, #serverImg, #photoPreview {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: none;
+    }
+    #overlayCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .placeholder {
+      text-align: center;
+      color: var(--muted);
+      padding: 24px;
+      max-width: 380px;
+    }
+    .placeholder strong {
+      display: block;
+      color: var(--text);
+      margin-bottom: 6px;
+      font-size: 1rem;
+    }
+    .status-bar {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      font-size: 0.88rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .enroll-box {
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+    .enroll-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    input[type="text"] {
+      flex: 1;
+      min-width: 180px;
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #090e1a;
+      color: var(--text);
+      font-size: 0.92rem;
+    }
+    input[type="text"]:focus {
+      outline: 2px solid rgba(56,189,248,.4);
+      border-color: var(--accent);
+    }
+    .progress-track {
+      margin-top: 10px;
+      height: 8px;
+      background: #090e1a;
+      border-radius: 999px;
+      overflow: hidden;
+      display: none;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #0ea5e9, #22c55e);
+      transition: width 0.15s ease;
+    }
+    .side-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .slider-group {
+      margin-bottom: 12px;
+    }
+    .slider-group:last-child { margin-bottom: 0; }
+    .slider-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.85rem;
+      margin-bottom: 4px;
+      color: var(--muted);
+    }
+    .slider-label strong { color: var(--text); }
+    input[type="range"] { width: 100%; accent-color: var(--accent); }
+
+    .badge-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .profile-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--panel-alt);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 5px 10px 5px 12px;
+      font-size: 0.85rem;
+    }
+    .profile-badge.marked {
+      border-color: rgba(34,197,94,.5);
+      background: rgba(34,197,94,.1);
+    }
+    .profile-badge button {
+      padding: 0 5px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 0.95rem;
+      line-height: 1;
+    }
+    .profile-badge button:hover { color: var(--red); background: transparent; }
+
+    .table-wrap {
+      max-height: 280px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.85rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      position: sticky;
+      top: 0;
+      background: var(--panel-alt);
+      color: var(--muted);
+      font-weight: 600;
+    }
+    tr:last-child td { border-bottom: none; }
+    .empty-note { color: var(--muted); font-size: 0.85rem; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Face Recognition Attendance System</h1>
+        <div class="subtitle">InsightFace <code>buffalo_sc</code> · Multi-Face CPU Recognition · Cosine Similarity &amp; Anti-Flicker</div>
+      </div>
+      <div class="pills">
+        <span class="pill accent" id="modelPill">Model: buffalo_sc (CPU)</span>
+        <span class="pill" id="enrolledPill">Enrolled: 0</span>
+        <span class="pill green" id="markedPill">Marked: 0</span>
+      </div>
+    </header>
+
+    <div class="layout">
+      <section class="card">
+        <div class="toolbar">
+          <button id="btnBrowserCam" class="btn-green">Start Browser Camera</button>
+          <button id="btnServerCam">Use Laptop Camera (Python)</button>
+          <label class="file-btn">
+            Test Photo
+            <input type="file" id="photoInput" accept="image/*" hidden />
+          </label>
+          <button id="btnStopCam" class="btn-danger" disabled>Stop Camera</button>
+        </div>
+
+        <div class="stage-wrap">
+          <div class="placeholder" id="stagePlaceholder">
+            <strong>Ready to Test</strong>
+            Click <b>Start Browser Camera</b> (recommended) or <b>Use Laptop Camera (Python)</b> to begin live multi-face recognition, or upload a photo with <b>Test Photo</b>.
+          </div>
+          <video id="webcamVideo" autoplay playsinline muted></video>
+          <img id="serverImg" alt="Server Webcam Feed" />
+          <img id="photoPreview" alt="Uploaded Photo" />
+          <canvas id="overlayCanvas"></canvas>
+        </div>
+
+        <div class="status-bar">
+          <span id="statusText">Idle — waiting for camera or photo.</span>
+          <span id="fpsText" style="color: var(--muted); font-size: 0.8rem;"></span>
+        </div>
+
+        <div class="enroll-box">
+          <h2>
+            <span>Enroll New Person</span>
+            <span style="font-size: 0.78rem; color: var(--muted); font-weight: 400;">Averages 15 live frames (or 1 uploaded photo)</span>
+          </h2>
+          <div class="enroll-row">
+            <input type="text" id="enrollName" placeholder="Enter person's name (e.g., Alice)" />
+            <button id="btnEnrollLive" class="btn-primary">Enroll from Camera (15 Frames)</button>
+            <label class="file-btn">
+              Enroll from Photo
+              <input type="file" id="enrollPhotoInput" accept="image/*" hidden />
+            </label>
+          </div>
+          <div class="progress-track" id="enrollProgressTrack">
+            <div class="progress-fill" id="enrollProgressFill"></div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="side-stack">
+        <section class="card">
+          <h2>Detection &amp; Anti-Flicker Settings</h2>
+          <div class="slider-group">
+            <div class="slider-label">
+              <span>Cosine Similarity Threshold</span>
+              <strong id="thresholdVal">0.40</strong>
+            </div>
+            <input type="range" id="thresholdSlider" min="0.20" max="0.70" step="0.01" value="0.40" />
+          </div>
+          <div class="slider-group">
+            <div class="slider-label">
+              <span>Anti-Flicker Consecutive Frames</span>
+              <strong id="streakVal">3</strong>
+            </div>
+            <input type="range" id="streakSlider" min="1" max="10" step="1" value="3" />
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>
+            <span>Enrolled Profiles</span>
+            <span class="empty-note" id="enrolledHint">Saved in embeddings.pkl</span>
+          </h2>
+          <div class="badge-list" id="enrolledList">
+            <span class="empty-note">No faces enrolled yet.</span>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>
+            <span>Attendance Log (attendance.csv)</span>
+            <span style="display: flex; gap: 6px;">
+              <button id="btnResetSession" style="padding: 4px 10px; font-size: 0.78rem;">Reset Session</button>
+              <button id="btnClearCsv" style="padding: 4px 10px; font-size: 0.78rem;">Clear CSV</button>
+              <a href="/api/attendance/csv" style="text-decoration: none;">
+                <button type="button" style="padding: 4px 10px; font-size: 0.78rem;">Download</button>
+              </a>
+            </span>
+          </h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Name</th><th>Date</th><th>Time</th></tr>
+              </thead>
+              <tbody id="attendanceBody">
+                <tr><td colspan="3" class="empty-note">No attendance marked yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+    const videoEl = document.getElementById("webcamVideo");
+    const serverImgEl = document.getElementById("serverImg");
+    const photoPreviewEl = document.getElementById("photoPreview");
+    const overlayCanvas = document.getElementById("overlayCanvas");
+    const overlayCtx = overlayCanvas.getContext("2d");
+    const placeholderEl = document.getElementById("stagePlaceholder");
+    const offscreenCanvas = document.createElement("canvas");
+    const offscreenCtx = offscreenCanvas.getContext("2d");
+
+    const btnBrowserCam = document.getElementById("btnBrowserCam");
+    const btnServerCam = document.getElementById("btnServerCam");
+    const btnStopCam = document.getElementById("btnStopCam");
+    const btnEnrollLive = document.getElementById("btnEnrollLive");
+    const photoInput = document.getElementById("photoInput");
+    const enrollPhotoInput = document.getElementById("enrollPhotoInput");
+    const enrollNameInput = document.getElementById("enrollName");
+    const statusText = document.getElementById("statusText");
+    const fpsText = document.getElementById("fpsText");
+    const enrollProgressTrack = document.getElementById("enrollProgressTrack");
+    const enrollProgressFill = document.getElementById("enrollProgressFill");
+
+    const thresholdSlider = document.getElementById("thresholdSlider");
+    const thresholdVal = document.getElementById("thresholdVal");
+    const streakSlider = document.getElementById("streakSlider");
+    const streakVal = document.getElementById("streakVal");
+
+    let activeSource = "none"; // "none" | "browser" | "server" | "photo"
+    let mediaStream = null;
+    let loopRunning = false;
+    let enrollingTarget = null; // { name, target, reset }
+    let serverPollTimer = null;
+
+    function setStatus(msg) {
+      statusText.textContent = msg;
+    }
+
+    function clearOverlay() {
+      overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+    }
+
+    function showStage(kind) {
+      placeholderEl.style.display = kind === "none" ? "block" : "none";
+      videoEl.style.display = kind === "browser" ? "block" : "none";
+      serverImgEl.style.display = kind === "server" ? "block" : "none";
+      photoPreviewEl.style.display = kind === "photo" ? "block" : "none";
+      btnStopCam.disabled = kind === "none" || kind === "photo";
+    }
+
+    function renderState(data) {
+      document.getElementById("enrolledPill").textContent = `Enrolled: ${data.enrolled.length}`;
+      document.getElementById("markedPill").textContent = `Marked: ${data.session_logged.length}`;
+      thresholdSlider.value = data.threshold;
+      thresholdVal.textContent = Number(data.threshold).toFixed(2);
+      streakSlider.value = data.consecutive_required;
+      streakVal.textContent = data.consecutive_required;
+
+      const listEl = document.getElementById("enrolledList");
+      listEl.innerHTML = "";
+      if (data.enrolled.length === 0) {
+        listEl.innerHTML = '<span class="empty-note">No faces enrolled yet.</span>';
+      } else {
+        const markedSet = new Set(data.session_logged);
+        data.enrolled.forEach((name) => {
+          const badge = document.createElement("span");
+          badge.className = "profile-badge" + (markedSet.has(name) ? " marked" : "");
+          const label = document.createElement("span");
+          label.textContent = name + (markedSet.has(name) ? " ✓" : "");
+          const delBtn = document.createElement("button");
+          delBtn.textContent = "×";
+          delBtn.title = `Remove ${name}`;
+          delBtn.onclick = async () => {
+            const res = await fetch(`/api/enrolled/${encodeURIComponent(name)}`, { method: "DELETE" });
+            if (res.ok) renderState(await res.json());
+          };
+          badge.appendChild(label);
+          badge.appendChild(delBtn);
+          listEl.appendChild(badge);
+        });
+      }
+
+      renderAttendanceTable(data.attendance_rows);
+    }
+
+    function renderAttendanceTable(rows) {
+      const tbody = document.getElementById("attendanceBody");
+      tbody.innerHTML = "";
+      if (!rows || rows.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="3" class="empty-note">No attendance marked yet.</td></tr>';
+        return;
+      }
+      rows.forEach((row) => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td><strong>${escapeHtml(row.name)}</strong></td><td>${escapeHtml(row.date)}</td><td>${escapeHtml(row.time)}</td>`;
+        tbody.appendChild(tr);
+      });
+    }
+
+    function escapeHtml(text) {
+      const div = document.createElement("div");
+      div.textContent = text;
+      return div.innerHTML;
+    }
+
+    async function refreshState() {
+      const res = await fetch("/api/state");
+      if (res.ok) renderState(await res.json());
+    }
+
+    function drawDetections(detections, srcW, srcH, reqStreak, enrollBbox = null, enrollLabel = "") {
+      const rect = overlayCanvas.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return;
+      overlayCanvas.width = rect.width;
+      overlayCanvas.height = rect.height;
+      clearOverlay();
+
+      const scale = Math.min(rect.width / srcW, rect.height / srcH);
+      const offsetX = (rect.width - srcW * scale) / 2;
+      const offsetY = (rect.height - srcH * scale) / 2;
+
+      if (enrollBbox) {
+        const [x1, y1, x2, y2] = enrollBbox;
+        const dx = offsetX + x1 * scale;
+        const dy = offsetY + y1 * scale;
+        const dw = (x2 - x1) * scale;
+        const dh = (y2 - y1) * scale;
+        drawBox(dx, dy, dw, dh, enrollLabel, "#22c55e");
+        return;
+      }
+
+      detections.forEach((det) => {
+        const [x1, y1, x2, y2] = det.bbox;
+        const dx = offsetX + x1 * scale;
+        const dy = offsetY + y1 * scale;
+        const dw = (x2 - x1) * scale;
+        const dh = (y2 - y1) * scale;
+
+        let color = "#ef4444";
+        let label = `Unknown (${Number(det.score).toFixed(2)})`;
+        if (det.name && !det.name.startsWith("Unknown")) {
+          if (det.marked) {
+            color = "#22c55e";
+            label = `${det.name} (${Number(det.score).toFixed(2)}) [Marked]`;
+          } else {
+            color = "#f59e0b";
+            label = `${det.name} (${Number(det.score).toFixed(2)}) [${det.streak}/${reqStreak}]`;
+          }
+        }
+        drawBox(dx, dy, dw, dh, label, color);
+      });
+    }
+
+    function drawBox(x, y, w, h, label, color) {
+      overlayCtx.strokeStyle = color;
+      overlayCtx.lineWidth = 3;
+      overlayCtx.strokeRect(x, y, w, h);
+
+      overlayCtx.font = "600 13px system-ui, sans-serif";
+      const textW = overlayCtx.measureText(label).width;
+      const padX = 6;
+      const boxH = 22;
+      const labelY = y > 26 ? y - boxH : y + 4;
+
+      overlayCtx.fillStyle = "rgba(11, 17, 32, 0.85)";
+      overlayCtx.fillRect(x, labelY, textW + padX * 2, boxH);
+      overlayCtx.fillStyle = color;
+      overlayCtx.fillText(label, x + padX, labelY + 15);
+    }
+
+    async function stopAllCameras() {
+      loopRunning = false;
+      enrollingTarget = null;
+      enrollProgressTrack.style.display = "none";
+      if (serverPollTimer) {
+        clearInterval(serverPollTimer);
+        serverPollTimer = null;
+      }
+      if (mediaStream) {
+        mediaStream.getTracks().forEach((t) => t.stop());
+        mediaStream = null;
+      }
+      if (activeSource === "server") {
+        serverImgEl.src = "";
+        await fetch("/api/server_camera/stop", { method: "POST" });
+      }
+      activeSource = "none";
+      fpsText.textContent = "";
+      clearOverlay();
+      showStage("none");
+      setStatus("Camera stopped.");
+    }
+
+    async function startBrowserCamera() {
+      await stopAllCameras();
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setStatus("Browser camera API unavailable here — try 'Use Laptop Camera (Python)' instead.");
+        return;
+      }
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false,
+        });
+        videoEl.srcObject = mediaStream;
+        await videoEl.play();
+        activeSource = "browser";
+        showStage("browser");
+        setStatus("Browser camera live — Attendance active.");
+        loopRunning = true;
+        processBrowserLoop();
+      } catch (err) {
+        setStatus(`Could not open browser camera (${err.message}). Try 'Use Laptop Camera (Python)' instead.`);
+      }
+    }
+
+    async function processBrowserLoop() {
+      while (loopRunning && activeSource === "browser") {
+        if (videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
+          await new Promise((r) => setTimeout(r, 50));
+          continue;
+        }
+        const t0 = performance.now();
+        offscreenCanvas.width = videoEl.videoWidth;
+        offscreenCanvas.height = videoEl.videoHeight;
+        offscreenCtx.drawImage(videoEl, 0, 0);
+
+        const blob = await new Promise((resolve) =>
+          offscreenCanvas.toBlob(resolve, "image/jpeg", 0.85)
+        );
+        if (!blob || !loopRunning) break;
+
+        try {
+          if (enrollingTarget) {
+            const fd = new FormData();
+            fd.append("name", enrollingTarget.name);
+            fd.append("target_frames", String(enrollingTarget.target));
+            fd.append("reset", enrollingTarget.reset ? "true" : "false");
+            fd.append("file", blob, "frame.jpg");
+            enrollingTarget.reset = false;
+
+            const res = await fetch("/api/enroll/frame", { method: "POST", body: fd });
+            const data = await res.json();
+            const pct = Math.round((data.captured / data.target) * 100);
+            enrollProgressTrack.style.display = "block";
+            enrollProgressFill.style.width = `${pct}%`;
+
+            if (data.status === "no_face") {
+              clearOverlay();
+              setStatus(`Enrolling ${data.name} (${data.captured}/${data.target}) — no face detected, look at camera.`);
+            } else if (data.status === "capturing") {
+              drawDetections([], data.frame_width, data.frame_height, 3, data.bbox, `Enrolling ${data.name}: ${data.captured}/${data.target}`);
+              setStatus(`Enrolling ${data.name}: captured ${data.captured}/${data.target} frames...`);
+            } else if (data.status === "complete") {
+              drawDetections([], data.frame_width, data.frame_height, 3, data.bbox, `Enrolled ${data.name}!`);
+              enrollingTarget = null;
+              setTimeout(() => { enrollProgressTrack.style.display = "none"; }, 800);
+              setStatus(`Enrollment complete for ${data.name}! Returning to Attendance Mode.`);
+              await refreshState();
+            }
+          } else {
+            const fd = new FormData();
+            fd.append("file", blob, "frame.jpg");
+            const res = await fetch("/api/attendance/frame", { method: "POST", body: fd });
+            const data = await res.json();
+            drawDetections(data.detections, data.frame_width, data.frame_height, data.consecutive_required);
+            if (data.status === "empty_db") {
+              setStatus("No faces enrolled yet — enter a name below and click Enroll.");
+            } else if (data.newly_marked && data.newly_marked.length > 0) {
+              setStatus(`Marked attendance: ${data.newly_marked.join(", ")}`);
+              renderAttendanceTable(data.attendance_rows);
+              await refreshState();
+            } else {
+              setStatus(`Attendance active — detected ${data.detections.length} face(s).`);
+            }
+          }
+          const dt = Math.max(1, Math.round(performance.now() - t0));
+          fpsText.textContent = `${(1000 / dt).toFixed(1)} FPS (${dt} ms)`;
+        } catch (err) {
+          setStatus(`Frame error: ${err.message}`);
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      }
+    }
+
+    async function startServerCamera(mode = "attendance", name = "") {
+      await stopAllCameras();
+      activeSource = "server";
+      showStage("server");
+      const qs = new URLSearchParams({
+        mode,
+        name,
+        target_frames: "15",
+        t: String(Date.now()),
+      });
+      serverImgEl.src = `/api/server_camera/stream?${qs.toString()}`;
+      setStatus(mode === "enroll"
+        ? `Laptop camera enrolling '${name}' (15 frames)...`
+        : "Laptop camera (Python) live — Attendance active.");
+      serverPollTimer = setInterval(refreshState, 1200);
+    }
+
+    btnBrowserCam.onclick = startBrowserCamera;
+    btnServerCam.onclick = () => startServerCamera("attendance");
+    btnStopCam.onclick = stopAllCameras;
+
+    btnEnrollLive.onclick = async () => {
+      const name = enrollNameInput.value.trim();
+      if (!name) {
+        setStatus("Please enter a person's name before enrolling.");
+        enrollNameInput.focus();
+        return;
+      }
+      if (activeSource === "browser") {
+        enrollingTarget = { name, target: 15, reset: true };
+        enrollProgressFill.style.width = "0%";
+        enrollProgressTrack.style.display = "block";
+        setStatus(`Starting 15-frame enrollment for '${name}'...`);
+      } else if (activeSource === "server") {
+        await startServerCamera("enroll", name);
+      } else {
+        await startBrowserCamera();
+        if (activeSource === "browser") {
+          enrollingTarget = { name, target: 15, reset: true };
+          enrollProgressFill.style.width = "0%";
+          enrollProgressTrack.style.display = "block";
+        }
+      }
+    };
+
+    photoInput.onchange = async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      await stopAllCameras();
+      activeSource = "photo";
+      photoPreviewEl.src = URL.createObjectURL(file);
+      showStage("photo");
+
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await fetch("/api/attendance/frame", { method: "POST", body: fd });
+      const data = await res.json();
+      photoPreviewEl.onload = () => {
+        drawDetections(data.detections, data.frame_width, data.frame_height, data.consecutive_required);
+      };
+      if (photoPreviewEl.complete) {
+        drawDetections(data.detections, data.frame_width, data.frame_height, data.consecutive_required);
+      }
+      setStatus(`Photo analyzed: ${data.detections.length} face(s) detected.`);
+      await refreshState();
+      photoInput.value = "";
+    };
+
+    enrollPhotoInput.onchange = async (e) => {
+      const file = e.target.files[0];
+      const name = enrollNameInput.value.trim();
+      if (!file) return;
+      if (!name) {
+        setStatus("Enter a person's name first before choosing an enrollment photo.");
+        enrollPhotoInput.value = "";
+        enrollNameInput.focus();
+        return;
+      }
+      await stopAllCameras();
+      activeSource = "photo";
+      photoPreviewEl.src = URL.createObjectURL(file);
+      showStage("photo");
+
+      const fd = new FormData();
+      fd.append("name", name);
+      fd.append("target_frames", "1");
+      fd.append("reset", "true");
+      fd.append("file", file);
+      const res = await fetch("/api/enroll/frame", { method: "POST", body: fd });
+      const data = await res.json();
+      if (data.status === "complete") {
+        const showBox = () => drawDetections([], data.frame_width, data.frame_height, 3, data.bbox, `Enrolled ${data.name}`);
+        photoPreviewEl.onload = showBox;
+        if (photoPreviewEl.complete) showBox();
+        setStatus(`Enrolled '${data.name}' from uploaded photo!`);
+        await refreshState();
+      } else {
+        setStatus(`No face detected in uploaded photo for '${name}'.`);
+      }
+      enrollPhotoInput.value = "";
+    };
+
+    async function pushSettings() {
+      const threshold = parseFloat(thresholdSlider.value);
+      const consecutive_required = parseInt(streakSlider.value, 10);
+      thresholdVal.textContent = threshold.toFixed(2);
+      streakVal.textContent = String(consecutive_required);
+      await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ threshold, consecutive_required }),
+      });
+    }
+
+    thresholdSlider.oninput = pushSettings;
+    streakSlider.oninput = pushSettings;
+
+    document.getElementById("btnResetSession").onclick = async () => {
+      const res = await fetch("/api/session/reset", { method: "POST" });
+      if (res.ok) {
+        renderState(await res.json());
+        setStatus("Session reset — marked faces can be re-logged.");
+      }
+    };
+
+    document.getElementById("btnClearCsv").onclick = async () => {
+      const res = await fetch("/api/session/reset?clear_csv=true", { method: "POST" });
+      if (res.ok) {
+        renderState(await res.json());
+        setStatus("Cleared attendance.csv and reset session.");
+      }
+    };
+
+    refreshState();
+  </script>
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=8000)

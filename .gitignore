@@ -1,0 +1,10 @@
+# Virtual environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+
+# Local runtime outputs (biometric embeddings & attendance records)
+embeddings.pkl
+attendance.csv
