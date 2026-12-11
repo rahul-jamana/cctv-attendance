@@ -1,20 +1,21 @@
 """Real-time multi-face attendance system using InsightFace (buffalo_sc) and OpenCV.
 
 This self-contained desktop script detects and recognizes multiple faces
-simultaneously from a laptop webcam on CPU (via ONNX Runtime), applies
-consecutive-frame anti-flicker verification, and logs unique session
-attendance entries to ``attendance.csv``.
+simultaneously from a webcam or RTSP CCTV stream on CPU (via ONNX Runtime),
+verifies live presence with MiniFASNet passive anti-spoofing (blocking mobile
+phone photos and printed-photo proxies), applies consecutive-frame anti-flicker
+verification, and logs unique session attendance entries to ``attendance.csv``.
 
 Testing Instructions
 --------------------
 1. Install dependencies:
-       pip install opencv-python insightface onnxruntime numpy
-2. Run:
+       pip install -r requirements.txt
+2. Run with default laptop webcam:
        python attendance_system.py
+   Or run with an office LAN CCTV RTSP stream:
+       python attendance_system.py --source "rtsp://user:pass@192.168.1.50:554/Streaming/Channels/101"
 3. First run will prompt you to enroll. Follow the on-screen instructions.
 4. Once enrolled, the system will automatically enter attendance mode.
-5. Test with multiple people (or by re-enrolling the same person under a
-   different name to simulate multiple people).
 
 Controls
 --------
@@ -27,14 +28,22 @@ Controls
 
 from __future__ import annotations
 
+import argparse
+import contextlib
 import csv
 import os
 import pickle
 import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
 from datetime import datetime
 
 import cv2
 import numpy as np
+import onnxruntime as ort
 from insightface.app import FaceAnalysis
 
 # ---------------------------------------------------------------------------
@@ -48,6 +57,7 @@ ATTENDANCE_FILE = "attendance.csv"
 MODEL_PACK = "buffalo_sc"
 DETECTION_SIZE = (640, 640)
 WEBCAM_INDEX = 0
+CAMERA_SOURCE_ENV = os.environ.get("CAMERA_SOURCE", "").strip()
 
 # Number of valid face frames averaged per person during enrollment.
 # Averaging 15 frames smooths out minor pose/lighting noise into one template.
@@ -60,13 +70,83 @@ ENROLL_FRAME_COUNT = 15
 # raise toward 0.50 for stricter matching, or lower toward 0.35 in dim light.
 SIMILARITY_THRESHOLD = 0.40
 
-# Anti-flicker guard: a recognized identity must appear in this many
+# Anti-flicker guard: a recognized LIVE identity must appear in this many
 # consecutive frames before attendance is marked in attendance.csv.
 # This filters out single-frame motion blur or brief false-positive spikes.
 CONSECUTIVE_FRAMES_REQUIRED = 3
 
+# Anti-spoofing (liveness) settings to block mobile phone / photo proxy attacks.
+LIVENESS_ENABLED = True
+LIVENESS_THRESHOLD = 0.55
+ANTI_SPOOF_MODELS_DIR = os.environ.get(
+    "ANTI_SPOOF_MODELS_DIR",
+    os.path.join(os.path.expanduser("~"), ".insightface", "models", "anti_spoof"),
+)
+ANTI_SPOOF_SPECS: tuple[tuple[str, float, str], ...] = (
+    (
+        "MiniFASNetV2.onnx",
+        2.7,
+        "https://github.com/yakhyo/face-anti-spoofing/releases/download/weights/MiniFASNetV2.onnx",
+    ),
+    (
+        "MiniFASNetV1SE.onnx",
+        4.0,
+        "https://github.com/yakhyo/face-anti-spoofing/releases/download/weights/MiniFASNetV1SE.onnx",
+    ),
+)
 
-def create_face_app() -> FaceAnalysis:
+_DEFAULT_LIVENESS_LOCK = threading.Lock()
+_DEFAULT_LIVENESS_DETECTOR: FaceLivenessDetector | None = None
+
+
+def parse_camera_source(source: str | int | None = None) -> int | str:
+    """Normalize a camera index or RTSP/file source string."""
+    if source is None:
+        raw = CAMERA_SOURCE_ENV or str(WEBCAM_INDEX)
+    elif isinstance(source, int):
+        return source
+    else:
+        raw = str(source).strip()
+
+    if not raw:
+        return WEBCAM_INDEX
+    if raw.isdigit():
+        return int(raw)
+    return raw
+
+
+def is_network_stream(source: int | str) -> bool:
+    """Return True if ``source`` is an RTSP/HTTP network CCTV stream URL."""
+    if not isinstance(source, str):
+        return False
+    lowered = source.strip().lower()
+    return lowered.startswith(("rtsp://", "rtsps://", "http://", "https://"))
+
+
+def mask_stream_credentials(source: int | str) -> str:
+    """Mask embedded username/password credentials when logging stream URLs."""
+    if not is_network_stream(source):
+        return str(source)
+    parsed = urllib.parse.urlsplit(str(source))
+    if parsed.password is None and parsed.username is None:
+        return str(source)
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    port = f":{parsed.port}" if parsed.port else ""
+    user = parsed.username or ""
+    auth = f"{user}:***@" if user else "***@"
+    return urllib.parse.urlunsplit(
+        (parsed.scheme, f"{auth}{host}{port}", parsed.path, parsed.query, parsed.fragment)
+    )
+
+
+CAMERA_SOURCE: int | str = parse_camera_source(None)
+
+
+def create_face_app(
+    det_size: tuple[int, int] = DETECTION_SIZE,
+) -> FaceAnalysis:
     """Initialize and prepare the InsightFace buffalo_sc CPU pipeline."""
     print(
         f"Loading InsightFace '{MODEL_PACK}' on CPU "
@@ -79,9 +159,193 @@ def create_face_app() -> FaceAnalysis:
         providers=["CPUExecutionProvider"],
     )
     # ctx_id=-1 enforces CPU mode; det_size=(640, 640) gives reliable detection
-    # across multiple faces at typical laptop webcam distances.
-    face_app.prepare(ctx_id=-1, det_size=DETECTION_SIZE)
+    # across multiple faces at typical webcam distances (increase for distant CCTV).
+    face_app.prepare(ctx_id=-1, det_size=det_size)
     return face_app
+
+
+def _download_file(url: str, destination: str) -> None:
+    """Download ``url`` atomically to ``destination``."""
+    os.makedirs(os.path.dirname(destination), exist_ok=True)
+    tmp_path = f"{destination}.tmp"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (CCTV-Attendance-System)"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp, open(
+            tmp_path, "wb"
+        ) as out_f:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                out_f.write(chunk)
+        if os.path.getsize(tmp_path) == 0:
+            raise RuntimeError(f"Downloaded empty model file from {url}")
+        os.replace(tmp_path, destination)
+    except Exception as exc:
+        with contextlib.suppress(OSError):
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        raise RuntimeError(
+            f"Failed to download anti-spoofing model from {url}: {exc}"
+        ) from exc
+
+
+def ensure_anti_spoof_models(
+    models_dir: str = ANTI_SPOOF_MODELS_DIR,
+) -> list[tuple[str, float]]:
+    """Ensure MiniFASNet ONNX weights exist locally and return ``(path, scale)`` pairs."""
+    resolved: list[tuple[str, float]] = []
+    for filename, scale, url in ANTI_SPOOF_SPECS:
+        model_path = os.path.join(models_dir, filename)
+        if not os.path.exists(model_path) or os.path.getsize(model_path) == 0:
+            print(f"Downloading anti-spoofing model '{filename}' (~1.7 MB)...")
+            _download_file(url, model_path)
+        resolved.append((model_path, scale))
+    return resolved
+
+
+class FaceLivenessDetector:
+    """Ensemble passive face anti-spoofing detector (MiniFASNetV2 + MiniFASNetV1SE).
+
+    Evaluates each detected face at 2.7x and 4.0x context scales so mobile-phone
+    bezels, screen moire/glare, and printed photo edges are detected reliably on CPU.
+    """
+
+    def __init__(
+        self,
+        model_specs: list[tuple[str, float]],
+        providers: list[str] | None = None,
+    ) -> None:
+        if not model_specs:
+            raise ValueError("At least one anti-spoofing ONNX model is required.")
+
+        selected_providers = providers or ["CPUExecutionProvider"]
+        self._models: list[
+            tuple[ort.InferenceSession, str, str, tuple[int, int], float]
+        ] = []
+        for model_path, scale in model_specs:
+            session = ort.InferenceSession(model_path, providers=selected_providers)
+            input_cfg = session.get_inputs()[0]
+            output_cfg = session.get_outputs()[0]
+            in_h = int(input_cfg.shape[2]) if len(input_cfg.shape) >= 4 else 80
+            in_w = int(input_cfg.shape[3]) if len(input_cfg.shape) >= 4 else 80
+            self._models.append(
+                (session, input_cfg.name, output_cfg.name, (in_w, in_h), float(scale))
+            )
+
+    @staticmethod
+    def _crop_face_with_scale(
+        image: np.ndarray,
+        bbox_xyxy: np.ndarray | list[float] | tuple[float, ...],
+        scale: float,
+        out_size: tuple[int, int] = (80, 80),
+    ) -> np.ndarray | None:
+        """Expand ``bbox_xyxy`` by ``scale`` within bounds and resize to ``out_size``."""
+        if image is None or image.size == 0:
+            return None
+        src_h, src_w = image.shape[:2]
+        if src_h < 2 or src_w < 2:
+            return None
+
+        x1, y1, x2, y2 = [float(v) for v in bbox_xyxy[:4]]
+        box_w = max(1.0, x2 - x1)
+        box_h = max(1.0, y2 - y1)
+
+        eff_scale = min((src_h - 1) / box_h, (src_w - 1) / box_w, scale)
+        new_w = box_w * eff_scale
+        new_h = box_h * eff_scale
+
+        center_x = x1 + box_w / 2.0
+        center_y = y1 + box_h / 2.0
+
+        cx1 = max(0, min(src_w - 1, int(center_x - new_w / 2.0)))
+        cy1 = max(0, min(src_h - 1, int(center_y - new_h / 2.0)))
+        cx2 = max(cx1, min(src_w - 1, int(center_x + new_w / 2.0)))
+        cy2 = max(cy1, min(src_h - 1, int(center_y + new_h / 2.0)))
+
+        cropped = image[cy1 : cy2 + 1, cx1 : cx2 + 1]
+        if cropped.size == 0:
+            return None
+        return cv2.resize(cropped, out_size)
+
+    @staticmethod
+    def _softmax(logits: np.ndarray) -> np.ndarray:
+        """Compute numerically stable softmax across class logits."""
+        shifted = logits - np.max(logits, axis=1, keepdims=True)
+        exps = np.exp(shifted)
+        return exps / np.sum(exps, axis=1, keepdims=True)
+
+    def predict(
+        self,
+        frame: np.ndarray,
+        bbox_xyxy: np.ndarray | list[float] | tuple[float, ...],
+        threshold: float = LIVENESS_THRESHOLD,
+    ) -> dict[str, object]:
+        """Classify a face detection as live ``Real`` or ``Spoof/Proxy``.
+
+        MiniFASNet outputs 3 classes: ``[print_attack, real_live, screen_replay]``.
+        """
+        probs_sum = np.zeros(3, dtype=np.float64)
+        ran_models = 0
+
+        for session, input_name, output_name, out_size, scale in self._models:
+            crop = self._crop_face_with_scale(frame, bbox_xyxy, scale, out_size)
+            if crop is None:
+                continue
+            tensor = crop.astype(np.float32).transpose(2, 0, 1)[None, ...]
+            logits = session.run([output_name], {input_name: tensor})[0]
+            probs_sum += self._softmax(np.asarray(logits, dtype=np.float64))[0]
+            ran_models += 1
+
+        if ran_models == 0:
+            return {
+                "is_real": False,
+                "liveness_score": 0.0,
+                "spoof_type": "Invalid Crop",
+                "print_score": 0.0,
+                "replay_score": 0.0,
+            }
+
+        avg_probs = probs_sum / float(ran_models)
+        print_prob = float(avg_probs[0])
+        real_prob = float(avg_probs[1])
+        replay_prob = float(avg_probs[2])
+
+        is_real = real_prob >= float(threshold)
+        if is_real:
+            spoof_type = "Real"
+        elif replay_prob >= print_prob:
+            spoof_type = "Screen/Replay"
+        else:
+            spoof_type = "Photo/Print"
+
+        return {
+            "is_real": is_real,
+            "liveness_score": round(real_prob, 4),
+            "spoof_type": spoof_type,
+            "print_score": round(print_prob, 4),
+            "replay_score": round(replay_prob, 4),
+        }
+
+
+def create_liveness_detector(
+    models_dir: str = ANTI_SPOOF_MODELS_DIR,
+) -> FaceLivenessDetector:
+    """Download (if missing) and load the MiniFASNet anti-spoofing ensemble."""
+    model_specs = ensure_anti_spoof_models(models_dir)
+    return FaceLivenessDetector(model_specs)
+
+
+def _get_default_liveness_detector() -> FaceLivenessDetector:
+    """Thread-safe lazy singleton so liveness cannot be skipped accidentally."""
+    global _DEFAULT_LIVENESS_DETECTOR
+    with _DEFAULT_LIVENESS_LOCK:
+        if _DEFAULT_LIVENESS_DETECTOR is None:
+            _DEFAULT_LIVENESS_DETECTOR = create_liveness_detector()
+        return _DEFAULT_LIVENESS_DETECTOR
 
 
 def _extract_embedding(face: object) -> np.ndarray | None:
@@ -113,16 +377,120 @@ def _clamp_bbox(
     return x1, y1, x2, y2
 
 
-def _open_webcam(index: int = WEBCAM_INDEX) -> cv2.VideoCapture:
-    """Open the laptop webcam and verify the stream is available."""
-    cap = cv2.VideoCapture(index)
+def _open_webcam(source: int | str = WEBCAM_INDEX) -> cv2.VideoCapture:
+    """Open a local webcam index or RTSP/network CCTV stream and verify it works."""
+    parsed = parse_camera_source(source)
+    if is_network_stream(parsed):
+        # Force TCP transport over RTSP to prevent UDP packet-loss smearing.
+        os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+        cap = cv2.VideoCapture(parsed, cv2.CAP_FFMPEG)
+    else:
+        cap = cv2.VideoCapture(parsed)
+
+    with contextlib.suppress(cv2.error, AttributeError):
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
     if not cap.isOpened():
         cap.release()
+        safe_source = mask_stream_credentials(parsed)
         raise RuntimeError(
-            f"Unable to open webcam at index {index}. "
-            "Check camera permissions and close other apps using the camera."
+            f"Unable to open camera source '{safe_source}'. "
+            "Check camera permissions, LAN/RTSP URL, and close other apps using it."
         )
     return cap
+
+
+class ThreadedVideoStream:
+    """Background frame grabber that keeps only the latest frame and auto-reconnects.
+
+    Prevents OpenCV's internal RTSP buffer from building multi-second lag while
+    InsightFace and MiniFASNet run inference on CPU.
+    """
+
+    def __init__(
+        self,
+        source: int | str = WEBCAM_INDEX,
+        opener: Callable[[int | str], cv2.VideoCapture] | None = None,
+    ) -> None:
+        self.source = parse_camera_source(source)
+        self._opener = opener or _open_webcam
+        self._cap = self._opener(self.source)
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._latest_frame: np.ndarray | None = None
+        self._frame_seq = 0
+        self._last_read_seq = 0
+        self._last_error: str | None = None
+        self._thread = threading.Thread(
+            target=self._reader_loop,
+            name="ThreadedVideoStreamReader",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _reconnect(self) -> bool:
+        """Close and reopen the capture device for network CCTV recovery."""
+        with contextlib.suppress(cv2.error, AttributeError, OSError):
+            self._cap.release()
+        backoff = 1.0
+        while not self._stop_event.is_set():
+            try:
+                self._cap = self._opener(self.source)
+                self._last_error = None
+                return True
+            except RuntimeError as exc:
+                self._last_error = str(exc)
+                if self._stop_event.wait(backoff):
+                    return False
+                backoff = min(5.0, backoff * 1.5)
+        return False
+
+    def _reader_loop(self) -> None:
+        failures = 0
+        network = is_network_stream(self.source)
+        while not self._stop_event.is_set():
+            ret, frame = self._cap.read()
+            if not ret or frame is None:
+                failures += 1
+                if network and failures >= 15:
+                    failures = 0
+                    if not self._reconnect():
+                        break
+                    continue
+                time.sleep(0.01)
+                continue
+
+            failures = 0
+            with self._lock:
+                self._latest_frame = frame
+                self._frame_seq += 1
+
+    def read(self, timeout: float = 2.0) -> tuple[bool, np.ndarray | None]:
+        """Return the newest unread frame if available within ``timeout`` seconds."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while not self._stop_event.is_set():
+            with self._lock:
+                if (
+                    self._latest_frame is not None
+                    and self._frame_seq != self._last_read_seq
+                ):
+                    self._last_read_seq = self._frame_seq
+                    return True, self._latest_frame.copy()
+            if time.monotonic() >= deadline:
+                with self._lock:
+                    if self._latest_frame is not None:
+                        return True, self._latest_frame.copy()
+                return False, None
+            time.sleep(0.005)
+        return False, None
+
+    def release(self) -> None:
+        """Stop the background reader and release the underlying camera handle."""
+        self._stop_event.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        with contextlib.suppress(cv2.error, AttributeError, OSError):
+            self._cap.release()
 
 
 def _draw_label(
@@ -279,15 +647,30 @@ def process_attendance_frame(
     threshold: float = SIMILARITY_THRESHOLD,
     consecutive_required: int = CONSECUTIVE_FRAMES_REQUIRED,
     attendance_path: str = ATTENDANCE_FILE,
+    liveness_detector: object | None = None,
+    liveness_threshold: float = LIVENESS_THRESHOLD,
+    require_liveness: bool = LIVENESS_ENABLED,
+    spoof_events: list[dict[str, object]] | None = None,
 ) -> tuple[list[dict[str, object]], list[str]]:
-    """Detect all faces in a frame, apply anti-flicker, and log attendance.
+    """Detect faces, verify anti-spoof liveness, apply anti-flicker, and log attendance.
 
     Returns ``(detections, newly_marked_entries)`` where each detection dict
-    contains ``bbox``, ``name``, ``score``, ``streak``, and ``marked``.
+    contains ``bbox``, ``name``, ``score``, ``streak``, ``marked``, ``is_real``,
+    ``spoof``, ``liveness_score``, and ``spoof_type``.
+    Spoof/proxy faces (e.g. photo on a mobile phone) never increment streaks and
+    never write attendance rows.
     """
     faces = face_app.get(frame)
+    detector = None
+    if require_liveness and faces:
+        detector = (
+            liveness_detector
+            if liveness_detector is not None
+            else _get_default_liveness_detector()
+        )
+
     frame_recognized_names: set[str] = set()
-    raw_detections: list[tuple[tuple[int, int, int, int], str, float]] = []
+    raw_detections: list[dict[str, object]] = []
 
     if faces:
         for face in faces:
@@ -295,14 +678,57 @@ def process_attendance_frame(
             if emb is None:
                 continue
             matched_name, best_score = _find_best_match(emb, db, threshold)
-            if matched_name != "Unknown":
+            clamped_bbox = _clamp_bbox(face.bbox, frame.shape)
+
+            if require_liveness and detector is not None:
+                live_info = detector.predict(  # type: ignore[attr-defined]
+                    frame, face.bbox, threshold=liveness_threshold
+                )
+                is_real = bool(live_info["is_real"])
+                liveness_score = float(live_info["liveness_score"])
+                spoof_type = str(live_info["spoof_type"])
+            else:
+                is_real = True
+                liveness_score = 1.0
+                spoof_type = "Disabled"
+
+            is_spoof = not is_real
+            if is_real and matched_name != "Unknown":
                 frame_recognized_names.add(matched_name)
+            elif is_spoof:
+                event = {
+                    "time": datetime.now().strftime("%H:%M:%S"),
+                    "attempted_name": matched_name,
+                    "similarity": round(float(best_score), 4),
+                    "liveness_score": round(liveness_score, 4),
+                    "spoof_type": spoof_type,
+                }
+                if spoof_events is not None:
+                    spoof_events.append(event)
+                target_label = (
+                    f"for '{matched_name}'"
+                    if matched_name != "Unknown"
+                    else "(Unknown face)"
+                )
+                print(
+                    f"[SPOOF BLOCKED] {spoof_type} proxy attempt {target_label} "
+                    f"(liveness={liveness_score:.2f}, sim={best_score:.2f})"
+                )
+
             raw_detections.append(
-                (_clamp_bbox(face.bbox, frame.shape), matched_name, best_score)
+                {
+                    "bbox": clamped_bbox,
+                    "name": matched_name,
+                    "score": round(float(best_score), 4),
+                    "is_real": is_real,
+                    "spoof": is_spoof,
+                    "liveness_score": round(liveness_score, 4),
+                    "spoof_type": spoof_type,
+                }
             )
 
-    # Anti-flicker consecutive-frame logic: increment streaks for names seen in
-    # this frame, and reset streaks to 0 for any absent name.
+    # Anti-flicker consecutive-frame logic: increment streaks only for LIVE
+    # names seen in this frame, and reset streaks to 0 for absent or spoofed names.
     tracked_names = set(consecutive_counts.keys()) | frame_recognized_names
     for person_name in tracked_names:
         if person_name in frame_recognized_names:
@@ -329,16 +755,22 @@ def process_attendance_frame(
             )
 
     detections: list[dict[str, object]] = []
-    for bbox, matched_name, score in raw_detections:
+    for raw_det in raw_detections:
+        matched_name = str(raw_det["name"])
+        is_spoof = bool(raw_det["spoof"])
         detections.append(
             {
-                "bbox": bbox,
+                "bbox": raw_det["bbox"],
                 "name": matched_name,
-                "score": round(float(score), 4),
+                "score": raw_det["score"],
                 "streak": consecutive_counts.get(matched_name, 0)
-                if matched_name != "Unknown"
+                if (not is_spoof and matched_name != "Unknown")
                 else 0,
-                "marked": matched_name in session_logged,
+                "marked": (not is_spoof) and (matched_name in session_logged),
+                "is_real": raw_det["is_real"],
+                "spoof": is_spoof,
+                "liveness_score": raw_det["liveness_score"],
+                "spoof_type": raw_det["spoof_type"],
             }
         )
 
@@ -353,17 +785,24 @@ def annotate_attendance_frame(
     consecutive_required: int = CONSECUTIVE_FRAMES_REQUIRED,
     hud_hint: str = "Q: Quit | R: Enroll",
 ) -> None:
-    """Draw recognition bounding boxes, status labels, and HUD on ``frame``."""
+    """Draw recognition bounding boxes, anti-spoof warnings, and HUD on ``frame``."""
     for det in detections:
         x1, y1, x2, y2 = det["bbox"]  # type: ignore[misc]
         matched_name = str(det["name"])
         score = float(det["score"])  # type: ignore[arg-type]
         streak = int(det["streak"])  # type: ignore[arg-type]
         marked = bool(det["marked"])
+        is_spoof = bool(det.get("spoof", False))
+        liveness_score = float(det.get("liveness_score", 1.0))  # type: ignore[arg-type]
+        spoof_type = str(det.get("spoof_type", "Spoof"))
 
-        if matched_name == "Unknown":
+        if is_spoof:
             color = (0, 0, 255)
-            label = f"Unknown ({score:.2f})"
+            who = f": {matched_name}" if matched_name != "Unknown" else ""
+            label = f"SPOOF ({spoof_type}){who} [L:{liveness_score:.2f}]"
+        elif matched_name == "Unknown":
+            color = (0, 128, 255)
+            label = f"Unknown ({score:.2f}) [Real:{liveness_score:.2f}]"
         elif marked:
             color = (0, 255, 0)
             label = f"{matched_name} ({score:.2f}) [Marked]"
@@ -396,11 +835,16 @@ def enroll_person(
     face_app: FaceAnalysis | None = None,
     embeddings_path: str = EMBEDDINGS_FILE,
     target_frames: int = ENROLL_FRAME_COUNT,
+    camera_source: int | str = CAMERA_SOURCE,
+    liveness_detector: object | None = None,
+    liveness_threshold: float = LIVENESS_THRESHOLD,
+    require_liveness: bool = LIVENESS_ENABLED,
 ) -> bool:
-    """Capture 10-15 webcam frames for ``name`` and save their average template.
+    """Capture 10-15 live frames for ``name`` and save their average template.
 
     For each captured frame, detects all faces, picks the largest face (assuming
-    the person being enrolled is closest to the camera), and collects its 512-D
+    the person being enrolled is closest to the camera), verifies liveness so
+    mobile-phone photos cannot be enrolled as proxies, and collects its 512-D
     embedding. Once ``target_frames`` samples are gathered, the vectors are
     averaged, re-normalized to unit length, and stored in ``embeddings.pkl``.
     """
@@ -411,6 +855,8 @@ def enroll_person(
 
     if face_app is None:
         face_app = create_face_app()
+    if require_liveness and liveness_detector is None:
+        liveness_detector = _get_default_liveness_detector()
 
     window_name = "Face Enrollment (Press 'Q' to cancel)"
     captured_embeddings: list[np.ndarray] = []
@@ -418,17 +864,17 @@ def enroll_person(
 
     print(
         f"\nStarting enrollment for '{clean_name}'. "
-        f"Look at the webcam until {target_frames} frames are captured..."
+        f"Look at the camera until {target_frames} live frames are captured..."
     )
 
-    cap = _open_webcam(WEBCAM_INDEX)
+    cap = _open_webcam(camera_source)
     try:
         while len(captured_embeddings) < target_frames:
             ret, frame = cap.read()
             if not ret or frame is None:
                 consecutive_read_failures += 1
                 if consecutive_read_failures > 30:
-                    print("Error: Webcam stopped returning frames.")
+                    print("Error: Camera stopped returning frames.")
                     return False
                 cv2.waitKey(10)
                 continue
@@ -449,28 +895,50 @@ def enroll_person(
             else:
                 # Select the largest bounding box so background bystanders are ignored.
                 largest_face = max(faces, key=_bbox_area)
-                emb = _extract_embedding(largest_face)
-
-                if emb is not None:
-                    captured_embeddings.append(emb)
-                    x1, y1, x2, y2 = _clamp_bbox(
-                        largest_face.bbox, display_frame.shape
+                x1, y1, x2, y2 = _clamp_bbox(
+                    largest_face.bbox, display_frame.shape
+                )
+                is_real = True
+                liveness_score = 1.0
+                spoof_type = "Disabled"
+                if require_liveness and liveness_detector is not None:
+                    live_info = liveness_detector.predict(  # type: ignore[attr-defined]
+                        frame, largest_face.bbox, threshold=liveness_threshold
                     )
+                    is_real = bool(live_info["is_real"])
+                    liveness_score = float(live_info["liveness_score"])
+                    spoof_type = str(live_info["spoof_type"])
+
+                if not is_real:
                     cv2.rectangle(
-                        display_frame, (x1, y1), (x2, y2), (0, 255, 0), 2
+                        display_frame, (x1, y1), (x2, y2), (0, 0, 255), 2
                     )
+                    _draw_label(
+                        display_frame,
+                        f"SPOOF BLOCKED ({spoof_type} {liveness_score:.2f}) - Use live face",
+                        (20, 35),
+                        (0, 0, 255),
+                        scale=0.65,
+                    )
+                else:
+                    emb = _extract_embedding(largest_face)
+                    if emb is not None:
+                        captured_embeddings.append(emb)
+                        cv2.rectangle(
+                            display_frame, (x1, y1), (x2, y2), (0, 255, 0), 2
+                        )
 
-                progress_text = (
-                    f"Enrolling {clean_name}: "
-                    f"{len(captured_embeddings)}/{target_frames}"
-                )
-                _draw_label(
-                    display_frame,
-                    progress_text,
-                    (20, 35),
-                    (0, 255, 0),
-                    scale=0.8,
-                )
+                    progress_text = (
+                        f"Enrolling {clean_name}: "
+                        f"{len(captured_embeddings)}/{target_frames}"
+                    )
+                    _draw_label(
+                        display_frame,
+                        progress_text,
+                        (20, 35),
+                        (0, 255, 0),
+                        scale=0.8,
+                    )
 
             cv2.imshow(window_name, display_frame)
             key = cv2.waitKey(50) & 0xFF
@@ -502,8 +970,14 @@ def run_attendance(
     logged_names: set[str] | None = None,
     embeddings_path: str = EMBEDDINGS_FILE,
     attendance_path: str = ATTENDANCE_FILE,
+    camera_source: int | str = CAMERA_SOURCE,
+    threshold: float = SIMILARITY_THRESHOLD,
+    consecutive_required: int = CONSECUTIVE_FRAMES_REQUIRED,
+    liveness_detector: object | None = None,
+    liveness_threshold: float = LIVENESS_THRESHOLD,
+    require_liveness: bool = LIVENESS_ENABLED,
 ) -> str:
-    """Run the real-time multi-face webcam attendance loop.
+    """Run the real-time multi-face webcam or RTSP CCTV attendance loop.
 
     Returns:
         ``"quit"`` when the user presses ``'Q'`` or closes the window, or
@@ -516,6 +990,8 @@ def run_attendance(
 
     if face_app is None:
         face_app = create_face_app()
+    if require_liveness and liveness_detector is None:
+        liveness_detector = _get_default_liveness_detector()
 
     # Track names already written to attendance.csv during this session so the
     # same person is never logged twice in one run.
@@ -528,25 +1004,31 @@ def run_attendance(
 
     window_name = "Face Recognition Attendance System"
     consecutive_read_failures = 0
+    parsed_source = parse_camera_source(camera_source)
 
     print("\n--- Attendance Mode Active ---")
+    print(f"Camera source: {mask_stream_credentials(parsed_source)}")
+    print(
+        f"Anti-Spoof Liveness: {'ON' if require_liveness else 'OFF'} "
+        f"(threshold={liveness_threshold:.2f})"
+    )
     print(f"Loaded {len(db)} enrolled profile(s): {', '.join(sorted(db))}")
     print("Controls: Press 'Q' to quit | Press 'R' to re-enroll / add people.")
 
-    cap = _open_webcam(WEBCAM_INDEX)
+    stream = ThreadedVideoStream(parsed_source, opener=_open_webcam)
     try:
         while True:
-            ret, frame = cap.read()
+            ret, frame = stream.read(timeout=2.0)
             if not ret or frame is None:
                 consecutive_read_failures += 1
-                if consecutive_read_failures > 30:
-                    print("Error: Webcam stopped returning frames.")
+                if not is_network_stream(parsed_source) and consecutive_read_failures > 30:
+                    print("Error: Camera stopped returning frames.")
                     return "quit"
                 cv2.waitKey(10)
                 continue
             consecutive_read_failures = 0
 
-            # Step 1-7: Detect faces, match against DB, apply anti-flicker,
+            # Detect faces, check anti-spoof liveness, match DB, apply anti-flicker,
             # log attendance to CSV, and draw annotated boxes/HUD.
             detections, _ = process_attendance_frame(
                 frame=frame,
@@ -554,16 +1036,19 @@ def run_attendance(
                 db=db,
                 consecutive_counts=consecutive_counts,
                 session_logged=session_logged,
-                threshold=SIMILARITY_THRESHOLD,
-                consecutive_required=CONSECUTIVE_FRAMES_REQUIRED,
+                threshold=threshold,
+                consecutive_required=consecutive_required,
                 attendance_path=attendance_path,
+                liveness_detector=liveness_detector,
+                liveness_threshold=liveness_threshold,
+                require_liveness=require_liveness,
             )
             annotate_attendance_frame(
                 frame=frame,
                 detections=detections,
                 enrolled_count=len(db),
                 marked_count=len(session_logged),
-                consecutive_required=CONSECUTIVE_FRAMES_REQUIRED,
+                consecutive_required=consecutive_required,
             )
 
             cv2.imshow(window_name, frame)
@@ -573,13 +1058,60 @@ def run_attendance(
             if key in (ord("r"), ord("R")):
                 return "enroll"
     finally:
-        cap.release()
+        stream.release()
         cv2.destroyAllWindows()
 
 
-def main() -> None:
-    """Entry point that loads embeddings and routes between Enroll and Attendance."""
-    face_app = create_face_app()
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="CCTV Face Recognition Attendance System with Anti-Spoofing"
+    )
+    parser.add_argument(
+        "--source",
+        default=None,
+        help="Camera index (0) or RTSP CCTV URL (defaults to CAMERA_SOURCE env or 0).",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=SIMILARITY_THRESHOLD,
+        help="Cosine similarity threshold (default: 0.40).",
+    )
+    parser.add_argument(
+        "--consecutive",
+        type=int,
+        default=CONSECUTIVE_FRAMES_REQUIRED,
+        help="Consecutive live frames required to mark attendance (default: 3).",
+    )
+    parser.add_argument(
+        "--liveness-threshold",
+        type=float,
+        default=LIVENESS_THRESHOLD,
+        help="Minimum MiniFASNet real-face probability [0..1] (default: 0.55).",
+    )
+    parser.add_argument(
+        "--det-size",
+        type=int,
+        default=DETECTION_SIZE[0],
+        help="Square SCRFD detection resolution, e.g. 640 or 960 for CCTV (default: 640).",
+    )
+    parser.add_argument(
+        "--disable-liveness",
+        action="store_true",
+        help="Disable anti-spoofing liveness check (not recommended).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Entry point that loads models and routes between Enroll and Attendance."""
+    args = _parse_args(argv)
+    camera_source = parse_camera_source(args.source)
+    det_dim = max(320, int(args.det_size))
+    require_liveness = not bool(args.disable_liveness)
+
+    face_app = create_face_app(det_size=(det_dim, det_dim))
+    liveness_detector = create_liveness_detector() if require_liveness else None
     session_logged: set[str] = set()
 
     db = load_embeddings(EMBEDDINGS_FILE)
@@ -621,7 +1153,14 @@ def main() -> None:
                     continue
 
                 try:
-                    enroll_person(user_input, face_app=face_app)
+                    enroll_person(
+                        user_input,
+                        face_app=face_app,
+                        camera_source=camera_source,
+                        liveness_detector=liveness_detector,
+                        liveness_threshold=args.liveness_threshold,
+                        require_liveness=require_liveness,
+                    )
                 except RuntimeError as exc:
                     print(f"Error: {exc}")
                     return
@@ -631,6 +1170,12 @@ def main() -> None:
                 action = run_attendance(
                     face_app=face_app,
                     logged_names=session_logged,
+                    camera_source=camera_source,
+                    threshold=args.threshold,
+                    consecutive_required=args.consecutive,
+                    liveness_detector=liveness_detector,
+                    liveness_threshold=args.liveness_threshold,
+                    require_liveness=require_liveness,
                 )
             except RuntimeError as exc:
                 print(f"Error: {exc}")

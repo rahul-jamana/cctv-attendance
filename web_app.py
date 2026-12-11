@@ -3,9 +3,10 @@
 Provides an easy-to-test browser UI on top of the core helpers in
 ``attendance_system.py`` supporting:
 - Browser webcam (``getUserMedia``) with real-time canvas bounding boxes
-- Direct Python webcam fallback (``cv2.VideoCapture(0)`` MJPEG stream)
-- Photo upload testing for multi-face recognition or quick enrollment
-- Live enrollment progress, tunable threshold/anti-flicker sliders, and CSV export
+- Direct Python webcam or RTSP CCTV stream (lag-free MJPEG stream)
+- Passive MiniFASNet anti-spoofing (blocks mobile-phone / printed photo proxies)
+- Photo upload testing for multi-face recognition, spoof testing, or enrollment
+- Live enrollment progress, tunable thresholds, spoof audit log, and CSV export
 
 Run locally with:
     .venv\\Scripts\\python.exe web_app.py
@@ -33,7 +34,7 @@ import attendance_system as core
 
 
 class SettingsPayload(BaseModel):
-    """Runtime threshold and anti-flicker settings sent from the UI."""
+    """Runtime threshold, anti-flicker, liveness, and camera settings."""
 
     threshold: float = Field(
         default=core.SIMILARITY_THRESHOLD, ge=0.10, le=0.90
@@ -41,6 +42,11 @@ class SettingsPayload(BaseModel):
     consecutive_required: int = Field(
         default=core.CONSECUTIVE_FRAMES_REQUIRED, ge=1, le=10
     )
+    liveness_enabled: bool = Field(default=core.LIVENESS_ENABLED)
+    liveness_threshold: float = Field(
+        default=core.LIVENESS_THRESHOLD, ge=0.10, le=0.95
+    )
+    camera_source: str | None = Field(default=None)
 
 
 class AttendanceWebState:
@@ -53,13 +59,19 @@ class AttendanceWebState:
     ) -> None:
         self.lock = threading.Lock()
         self.face_app = None
+        self.liveness_detector = None
         self.embeddings_path = embeddings_path
         self.attendance_path = attendance_path
         self.threshold = core.SIMILARITY_THRESHOLD
         self.consecutive_required = core.CONSECUTIVE_FRAMES_REQUIRED
+        self.liveness_enabled = core.LIVENESS_ENABLED
+        self.liveness_threshold = core.LIVENESS_THRESHOLD
+        self.camera_source: int | str = core.CAMERA_SOURCE
         self.session_logged: set[str] = set()
         self.consecutive_counts: dict[str, int] = {}
         self.enroll_buffers: dict[str, list[np.ndarray]] = {}
+        self.spoof_events: list[dict[str, object]] = []
+        self.spoof_blocked_count = 0
         self.server_cam_stop = threading.Event()
         self.server_cam_active = False
 
@@ -69,6 +81,13 @@ class AttendanceWebState:
             if self.face_app is None:
                 self.face_app = core.create_face_app()
             return self.face_app
+
+    def get_liveness_detector(self):
+        """Lazily initialize MiniFASNet anti-spoofing once per process."""
+        with self.lock:
+            if self.liveness_detector is None:
+                self.liveness_detector = core.create_liveness_detector()
+            return self.liveness_detector
 
 
 state = AttendanceWebState()
@@ -99,6 +118,16 @@ def _decode_uploaded_image(raw_bytes: bytes) -> np.ndarray:
     return frame
 
 
+def _record_spoof_events(events: list[dict[str, object]]) -> None:
+    """Append newly blocked proxy attempts (caller must hold ``state.lock``)."""
+    if not events:
+        return
+    state.spoof_blocked_count += len(events)
+    state.spoof_events.extend(events)
+    if len(state.spoof_events) > 50:
+        state.spoof_events = state.spoof_events[-50:]
+
+
 def _snapshot_state() -> dict[str, object]:
     """Return a JSON-serializable snapshot of enrolled DB and session log."""
     with state.lock:
@@ -109,6 +138,11 @@ def _snapshot_state() -> dict[str, object]:
             "attendance_rows": _read_attendance_rows(state.attendance_path),
             "threshold": round(state.threshold, 2),
             "consecutive_required": state.consecutive_required,
+            "liveness_enabled": state.liveness_enabled,
+            "liveness_threshold": round(state.liveness_threshold, 2),
+            "camera_source": core.mask_stream_credentials(state.camera_source),
+            "spoof_blocked_count": state.spoof_blocked_count,
+            "recent_spoofs": list(reversed(state.spoof_events[-10:])),
             "model_pack": core.MODEL_PACK,
             "server_camera_active": state.server_cam_active,
         }
@@ -116,8 +150,9 @@ def _snapshot_state() -> dict[str, object]:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Preload buffalo_sc on CPU when the web server starts."""
+    """Preload buffalo_sc and MiniFASNet on CPU when the web server starts."""
     state.get_face_app()
+    state.get_liveness_detector()
     yield
     state.server_cam_stop.set()
 
@@ -139,10 +174,14 @@ def get_state() -> dict[str, object]:
 
 @app.post("/api/settings")
 def update_settings(payload: SettingsPayload) -> dict[str, object]:
-    """Update cosine similarity threshold and consecutive-frame requirement."""
+    """Update similarity, anti-flicker, liveness, and camera settings."""
     with state.lock:
         state.threshold = float(payload.threshold)
         state.consecutive_required = int(payload.consecutive_required)
+        state.liveness_enabled = bool(payload.liveness_enabled)
+        state.liveness_threshold = float(payload.liveness_threshold)
+        if payload.camera_source is not None:
+            state.camera_source = core.parse_camera_source(payload.camera_source)
     return _snapshot_state()
 
 
@@ -152,6 +191,8 @@ def reset_session(clear_csv: bool = Query(default=False)) -> dict[str, object]:
     with state.lock:
         state.session_logged.clear()
         state.consecutive_counts.clear()
+        state.spoof_events.clear()
+        state.spoof_blocked_count = 0
         if clear_csv and os.path.exists(state.attendance_path):
             os.remove(state.attendance_path)
     return _snapshot_state()
@@ -205,6 +246,7 @@ async def enroll_frame(
     file: Annotated[UploadFile, File()],
     target_frames: Annotated[int, Form()] = core.ENROLL_FRAME_COUNT,
     reset: Annotated[bool, Form()] = False,
+    check_liveness: Annotated[bool, Form()] = True,
 ) -> dict[str, object]:
     """Process one enrollment frame for ``name`` and save when complete."""
     clean_name = name.strip()
@@ -215,6 +257,11 @@ async def enroll_frame(
     raw = await file.read()
     frame = _decode_uploaded_image(raw)
     face_app = state.get_face_app()
+    liveness_detector = (
+        state.get_liveness_detector()
+        if (check_liveness and state.liveness_enabled)
+        else None
+    )
 
     with state.lock:
         if reset:
@@ -236,8 +283,38 @@ async def enroll_frame(
             }
 
         largest_face = max(faces, key=core._bbox_area)
-        emb = core._extract_embedding(largest_face)
         bbox = list(core._clamp_bbox(largest_face.bbox, frame.shape))
+
+        if liveness_detector is not None and state.liveness_enabled:
+            live_info = liveness_detector.predict(
+                frame, largest_face.bbox, threshold=state.liveness_threshold
+            )
+            if not live_info["is_real"]:
+                _record_spoof_events(
+                    [
+                        {
+                            "time": time.strftime("%H:%M:%S"),
+                            "attempted_name": f"Enroll:{clean_name}",
+                            "similarity": 0.0,
+                            "liveness_score": live_info["liveness_score"],
+                            "spoof_type": live_info["spoof_type"],
+                        }
+                    ]
+                )
+                return {
+                    "status": "spoof_detected",
+                    "name": clean_name,
+                    "captured": len(buf),
+                    "target": target_frames,
+                    "frame_width": width,
+                    "frame_height": height,
+                    "bbox": bbox,
+                    "liveness_score": live_info["liveness_score"],
+                    "spoof_type": live_info["spoof_type"],
+                    "spoof_blocked_count": state.spoof_blocked_count,
+                }
+
+        emb = core._extract_embedding(largest_face)
         if emb is not None:
             buf.append(emb)
 
@@ -280,26 +357,58 @@ async def enroll_frame(
 async def attendance_frame(
     file: Annotated[UploadFile, File()],
 ) -> dict[str, object]:
-    """Detect and recognize all faces in one uploaded or webcam frame."""
+    """Detect, verify anti-spoof liveness, and recognize faces in one frame."""
     raw = await file.read()
     frame = _decode_uploaded_image(raw)
     height, width = frame.shape[:2]
     face_app = state.get_face_app()
+    liveness_detector = (
+        state.get_liveness_detector() if state.liveness_enabled else None
+    )
 
     with state.lock:
         db = core.load_embeddings(state.embeddings_path)
         if not db:
             faces = face_app.get(frame)
-            detections = [
-                {
-                    "bbox": list(core._clamp_bbox(face.bbox, frame.shape)),
-                    "name": "Unknown (No profiles enrolled)",
-                    "score": 0.0,
-                    "streak": 0,
-                    "marked": False,
-                }
-                for face in (faces or [])
-            ]
+            detections = []
+            new_spoofs: list[dict[str, object]] = []
+            for face in faces or []:
+                if liveness_detector is not None:
+                    live_info = liveness_detector.predict(
+                        frame, face.bbox, threshold=state.liveness_threshold
+                    )
+                else:
+                    live_info = {
+                        "is_real": True,
+                        "liveness_score": 1.0,
+                        "spoof_type": "Disabled",
+                    }
+                is_real = bool(live_info["is_real"])
+                is_spoof = not is_real
+                if is_spoof:
+                    new_spoofs.append(
+                        {
+                            "time": time.strftime("%H:%M:%S"),
+                            "attempted_name": "Unknown",
+                            "similarity": 0.0,
+                            "liveness_score": live_info["liveness_score"],
+                            "spoof_type": live_info["spoof_type"],
+                        }
+                    )
+                detections.append(
+                    {
+                        "bbox": list(core._clamp_bbox(face.bbox, frame.shape)),
+                        "name": "Unknown (No profiles enrolled)",
+                        "score": 0.0,
+                        "streak": 0,
+                        "marked": False,
+                        "is_real": is_real,
+                        "spoof": is_spoof,
+                        "liveness_score": live_info["liveness_score"],
+                        "spoof_type": live_info["spoof_type"],
+                    }
+                )
+            _record_spoof_events(new_spoofs)
             return {
                 "status": "empty_db",
                 "frame_width": width,
@@ -307,10 +416,15 @@ async def attendance_frame(
                 "detections": detections,
                 "newly_marked": [],
                 "consecutive_required": state.consecutive_required,
+                "liveness_enabled": state.liveness_enabled,
+                "liveness_threshold": round(state.liveness_threshold, 2),
                 "session_logged": sorted(state.session_logged),
                 "attendance_rows": _read_attendance_rows(state.attendance_path),
+                "spoof_blocked_count": state.spoof_blocked_count,
+                "recent_spoofs": list(reversed(state.spoof_events[-10:])),
             }
 
+        new_spoofs = []
         detections, newly_marked = core.process_attendance_frame(
             frame=frame,
             face_app=face_app,
@@ -320,7 +434,12 @@ async def attendance_frame(
             threshold=state.threshold,
             consecutive_required=state.consecutive_required,
             attendance_path=state.attendance_path,
+            liveness_detector=liveness_detector,
+            liveness_threshold=state.liveness_threshold,
+            require_liveness=state.liveness_enabled,
+            spoof_events=new_spoofs,
         )
+        _record_spoof_events(new_spoofs)
         serializable_dets = [
             {
                 "bbox": list(det["bbox"]),  # type: ignore[arg-type]
@@ -328,6 +447,10 @@ async def attendance_frame(
                 "score": det["score"],
                 "streak": det["streak"],
                 "marked": det["marked"],
+                "is_real": det["is_real"],
+                "spoof": det["spoof"],
+                "liveness_score": det["liveness_score"],
+                "spoof_type": det["spoof_type"],
             }
             for det in detections
         ]
@@ -338,8 +461,12 @@ async def attendance_frame(
             "detections": serializable_dets,
             "newly_marked": newly_marked,
             "consecutive_required": state.consecutive_required,
+            "liveness_enabled": state.liveness_enabled,
+            "liveness_threshold": round(state.liveness_threshold, 2),
             "session_logged": sorted(state.session_logged),
             "attendance_rows": _read_attendance_rows(state.attendance_path),
+            "spoof_blocked_count": state.spoof_blocked_count,
+            "recent_spoofs": list(reversed(state.spoof_events[-10:])),
         }
 
 
@@ -347,10 +474,14 @@ def _server_mjpeg_generator(
     mode: str,
     enroll_name: str,
     target_frames: int,
+    source_override: str | None = None,
 ) -> Iterator[bytes]:
-    """Stream annotated frames directly from Python's ``VideoCapture(0)``."""
+    """Stream annotated frames from Python's local webcam or RTSP CCTV stream."""
     face_app = state.get_face_app()
-    # Wait briefly if a prior stream is still releasing the Windows camera handle.
+    liveness_detector = (
+        state.get_liveness_detector() if state.liveness_enabled else None
+    )
+    # Wait briefly if a prior stream is still releasing the camera handle.
     for _ in range(30):
         if not state.server_cam_active:
             break
@@ -358,13 +489,18 @@ def _server_mjpeg_generator(
 
     state.server_cam_stop.clear()
     state.server_cam_active = True
+    raw_source = (
+        core.parse_camera_source(source_override)
+        if source_override is not None and source_override.strip()
+        else state.camera_source
+    )
 
     try:
-        cap = core._open_webcam(core.WEBCAM_INDEX)
+        stream = core.ThreadedVideoStream(raw_source, opener=core._open_webcam)
     except RuntimeError as exc:
         state.server_cam_active = False
         err_img = np.zeros((360, 640, 3), dtype=np.uint8)
-        core._draw_label(err_img, str(exc)[:60], (20, 180), (0, 0, 255), 0.65)
+        core._draw_label(err_img, str(exc)[:68], (20, 180), (0, 0, 255), 0.58)
         ok, buf = cv2.imencode(".jpg", err_img)
         if ok:
             yield (
@@ -380,12 +516,20 @@ def _server_mjpeg_generator(
 
     try:
         while not state.server_cam_stop.is_set():
-            ret, frame = cap.read()
+            ret, frame = stream.read(timeout=1.0)
             if not ret or frame is None:
                 time.sleep(0.03)
                 continue
 
             with state.lock:
+                live_det = (
+                    liveness_detector
+                    if state.liveness_enabled
+                    else None
+                )
+                if live_det is None and state.liveness_enabled:
+                    live_det = state.get_liveness_detector()
+
                 if current_mode == "enroll" and clean_name:
                     faces = face_app.get(frame)
                     if not faces:
@@ -398,23 +542,59 @@ def _server_mjpeg_generator(
                         )
                     else:
                         largest = max(faces, key=core._bbox_area)
-                        emb = core._extract_embedding(largest)
-                        if emb is not None:
-                            captured_embs.append(emb)
-                            x1, y1, x2, y2 = core._clamp_bbox(
-                                largest.bbox, frame.shape
+                        x1, y1, x2, y2 = core._clamp_bbox(
+                            largest.bbox, frame.shape
+                        )
+                        is_real = True
+                        live_score = 1.0
+                        spoof_type = "Disabled"
+                        if live_det is not None:
+                            live_info = live_det.predict(
+                                frame,
+                                largest.bbox,
+                                threshold=state.liveness_threshold,
+                            )
+                            is_real = bool(live_info["is_real"])
+                            live_score = float(live_info["liveness_score"])
+                            spoof_type = str(live_info["spoof_type"])
+
+                        if not is_real:
+                            _record_spoof_events(
+                                [
+                                    {
+                                        "time": time.strftime("%H:%M:%S"),
+                                        "attempted_name": f"Enroll:{clean_name}",
+                                        "similarity": 0.0,
+                                        "liveness_score": live_score,
+                                        "spoof_type": spoof_type,
+                                    }
+                                ]
                             )
                             cv2.rectangle(
-                                frame, (x1, y1), (x2, y2), (0, 255, 0), 2
+                                frame, (x1, y1), (x2, y2), (0, 0, 255), 2
                             )
-                        core._draw_label(
-                            frame,
-                            f"Enrolling {clean_name}: "
-                            f"{len(captured_embs)}/{target_frames}",
-                            (20, 35),
-                            (0, 255, 0),
-                            0.8,
-                        )
+                            core._draw_label(
+                                frame,
+                                f"SPOOF BLOCKED ({spoof_type} {live_score:.2f})",
+                                (20, 35),
+                                (0, 0, 255),
+                                0.7,
+                            )
+                        else:
+                            emb = core._extract_embedding(largest)
+                            if emb is not None:
+                                captured_embs.append(emb)
+                                cv2.rectangle(
+                                    frame, (x1, y1), (x2, y2), (0, 255, 0), 2
+                                )
+                            core._draw_label(
+                                frame,
+                                f"Enrolling {clean_name}: "
+                                f"{len(captured_embs)}/{target_frames}",
+                                (20, 35),
+                                (0, 255, 0),
+                                0.8,
+                            )
                     if len(captured_embs) >= target_frames:
                         template = core.average_normalized_embedding(
                             captured_embs
@@ -436,6 +616,7 @@ def _server_mjpeg_generator(
                             0.65,
                         )
                     else:
+                        new_spoofs: list[dict[str, object]] = []
                         detections, _ = core.process_attendance_frame(
                             frame=frame,
                             face_app=face_app,
@@ -445,6 +626,16 @@ def _server_mjpeg_generator(
                             threshold=state.threshold,
                             consecutive_required=state.consecutive_required,
                             attendance_path=state.attendance_path,
+                            liveness_detector=live_det,
+                            liveness_threshold=state.liveness_threshold,
+                            require_liveness=state.liveness_enabled,
+                            spoof_events=new_spoofs,
+                        )
+                        _record_spoof_events(new_spoofs)
+                        hud_src = (
+                            "RTSP CCTV"
+                            if core.is_network_stream(raw_source)
+                            else "Server Camera"
                         )
                         core.annotate_attendance_frame(
                             frame=frame,
@@ -452,7 +643,7 @@ def _server_mjpeg_generator(
                             enrolled_count=len(db),
                             marked_count=len(state.session_logged),
                             consecutive_required=state.consecutive_required,
-                            hud_hint="Server Camera",
+                            hud_hint=hud_src,
                         )
 
             ok, encoded = cv2.imencode(
@@ -466,7 +657,7 @@ def _server_mjpeg_generator(
                 )
             time.sleep(0.02)
     finally:
-        cap.release()
+        stream.release()
         state.server_cam_active = False
 
 
@@ -475,10 +666,11 @@ def server_camera_stream(
     mode: str = Query(default="attendance"),
     name: str = Query(default=""),
     target_frames: int = Query(default=core.ENROLL_FRAME_COUNT, ge=1, le=30),
+    source: str | None = Query(default=None),
 ) -> StreamingResponse:
-    """MJPEG live stream using Python's local OpenCV webcam."""
+    """MJPEG live stream using Python's local OpenCV webcam or RTSP CCTV URL."""
     return StreamingResponse(
-        _server_mjpeg_generator(mode, name, target_frames),
+        _server_mjpeg_generator(mode, name, target_frames, source),
         media_type="multipart/x-mixed-replace; boundary=frame",
     )
 
@@ -558,6 +750,30 @@ WEB_UI_HTML = """<!DOCTYPE html>
     }
     .pill.accent { color: var(--accent); border-color: rgba(56,189,248,.35); }
     .pill.green { color: var(--green); border-color: rgba(34,197,94,.35); }
+    .pill.red { color: var(--red); border-color: rgba(239,68,68,.35); }
+    .toggle-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+      font-size: 0.88rem;
+    }
+    .toggle-row label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+    }
+    .source-row {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+      align-items: center;
+    }
+    .source-row input[type="text"] {
+      font-size: 0.84rem;
+      padding: 7px 10px;
+    }
 
     .layout {
       display: grid;
@@ -796,12 +1012,13 @@ WEB_UI_HTML = """<!DOCTYPE html>
     <header>
       <div>
         <h1>Face Recognition Attendance System</h1>
-        <div class="subtitle">InsightFace <code>buffalo_sc</code> · Multi-Face CPU Recognition · Cosine Similarity &amp; Anti-Flicker</div>
+        <div class="subtitle">InsightFace <code>buffalo_sc</code> · MiniFASNet Anti-Spoof (No Proxy) · Webcam &amp; RTSP CCTV</div>
       </div>
       <div class="pills">
-        <span class="pill accent" id="modelPill">Model: buffalo_sc (CPU)</span>
+        <span class="pill accent" id="modelPill">Model: buffalo_sc + Anti-Spoof</span>
         <span class="pill" id="enrolledPill">Enrolled: 0</span>
         <span class="pill green" id="markedPill">Marked: 0</span>
+        <span class="pill red" id="spoofPill">Spoofs Blocked: 0</span>
       </div>
     </header>
 
@@ -809,12 +1026,17 @@ WEB_UI_HTML = """<!DOCTYPE html>
       <section class="card">
         <div class="toolbar">
           <button id="btnBrowserCam" class="btn-green">Start Browser Camera</button>
-          <button id="btnServerCam">Use Laptop Camera (Python)</button>
+          <button id="btnServerCam">Use Python / CCTV Stream</button>
           <label class="file-btn">
             Test Photo
             <input type="file" id="photoInput" accept="image/*" hidden />
           </label>
           <button id="btnStopCam" class="btn-danger" disabled>Stop Camera</button>
+        </div>
+
+        <div class="source-row">
+          <input type="text" id="cameraSourceInput" placeholder="Camera source: 0 or rtsp://user:pass@192.168.1.50:554/Streaming/Channels/101" value="0" />
+          <button id="btnApplySource" type="button">Set Source</button>
         </div>
 
         <div class="stage-wrap">
@@ -854,7 +1076,20 @@ WEB_UI_HTML = """<!DOCTYPE html>
 
       <aside class="side-stack">
         <section class="card">
-          <h2>Detection &amp; Anti-Flicker Settings</h2>
+          <h2>Detection &amp; Anti-Spoof Settings</h2>
+          <div class="toggle-row">
+            <label>
+              <input type="checkbox" id="livenessToggle" checked />
+              <span><strong>Anti-Spoof Liveness</strong> (Block Phone / Photo Proxy)</span>
+            </label>
+          </div>
+          <div class="slider-group">
+            <div class="slider-label">
+              <span>Liveness Threshold (Real Face Min)</span>
+              <strong id="livenessVal">0.55</strong>
+            </div>
+            <input type="range" id="livenessSlider" min="0.20" max="0.90" step="0.01" value="0.55" />
+          </div>
           <div class="slider-group">
             <div class="slider-label">
               <span>Cosine Similarity Threshold</span>
@@ -868,6 +1103,23 @@ WEB_UI_HTML = """<!DOCTYPE html>
               <strong id="streakVal">3</strong>
             </div>
             <input type="range" id="streakSlider" min="1" max="10" step="1" value="3" />
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>
+            <span>Blocked Proxy / Spoof Attempts</span>
+            <span class="empty-note" id="spoofHint">Never marked present</span>
+          </h2>
+          <div class="table-wrap" style="max-height: 150px;">
+            <table>
+              <thead>
+                <tr><th>Attempted</th><th>Type</th><th>Live</th><th>Time</th></tr>
+              </thead>
+              <tbody id="spoofBody">
+                <tr><td colspan="4" class="empty-note">No proxy attempts blocked.</td></tr>
+              </tbody>
+            </table>
           </div>
         </section>
 
@@ -933,6 +1185,11 @@ WEB_UI_HTML = """<!DOCTYPE html>
     const thresholdVal = document.getElementById("thresholdVal");
     const streakSlider = document.getElementById("streakSlider");
     const streakVal = document.getElementById("streakVal");
+    const livenessToggle = document.getElementById("livenessToggle");
+    const livenessSlider = document.getElementById("livenessSlider");
+    const livenessVal = document.getElementById("livenessVal");
+    const cameraSourceInput = document.getElementById("cameraSourceInput");
+    const btnApplySource = document.getElementById("btnApplySource");
 
     let activeSource = "none"; // "none" | "browser" | "server" | "photo"
     let mediaStream = null;
@@ -959,10 +1216,21 @@ WEB_UI_HTML = """<!DOCTYPE html>
     function renderState(data) {
       document.getElementById("enrolledPill").textContent = `Enrolled: ${data.enrolled.length}`;
       document.getElementById("markedPill").textContent = `Marked: ${data.session_logged.length}`;
+      document.getElementById("spoofPill").textContent = `Spoofs Blocked: ${data.spoof_blocked_count || 0}`;
       thresholdSlider.value = data.threshold;
       thresholdVal.textContent = Number(data.threshold).toFixed(2);
       streakSlider.value = data.consecutive_required;
       streakVal.textContent = data.consecutive_required;
+      if (typeof data.liveness_enabled === "boolean") {
+        livenessToggle.checked = data.liveness_enabled;
+      }
+      if (data.liveness_threshold !== undefined) {
+        livenessSlider.value = data.liveness_threshold;
+        livenessVal.textContent = Number(data.liveness_threshold).toFixed(2);
+      }
+      if (data.camera_source !== undefined && document.activeElement !== cameraSourceInput) {
+        cameraSourceInput.value = String(data.camera_source);
+      }
 
       const listEl = document.getElementById("enrolledList");
       listEl.innerHTML = "";
@@ -989,6 +1257,21 @@ WEB_UI_HTML = """<!DOCTYPE html>
       }
 
       renderAttendanceTable(data.attendance_rows);
+      renderSpoofTable(data.recent_spoofs || []);
+    }
+
+    function renderSpoofTable(rows) {
+      const tbody = document.getElementById("spoofBody");
+      tbody.innerHTML = "";
+      if (!rows || rows.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="4" class="empty-note">No proxy attempts blocked.</td></tr>';
+        return;
+      }
+      rows.forEach((row) => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `<td style="color: var(--red);"><strong>${escapeHtml(String(row.attempted_name || "Unknown"))}</strong></td><td>${escapeHtml(String(row.spoof_type || "Spoof"))}</td><td>${Number(row.liveness_score || 0).toFixed(2)}</td><td>${escapeHtml(String(row.time || ""))}</td>`;
+        tbody.appendChild(tr);
+      });
     }
 
     function renderAttendanceTable(rows) {
@@ -1046,7 +1329,11 @@ WEB_UI_HTML = """<!DOCTYPE html>
 
         let color = "#ef4444";
         let label = `Unknown (${Number(det.score).toFixed(2)})`;
-        if (det.name && !det.name.startsWith("Unknown")) {
+        if (det.spoof) {
+          color = "#ef4444";
+          const who = det.name && !det.name.startsWith("Unknown") ? `: ${det.name}` : "";
+          label = `SPOOF (${det.spoof_type || "Proxy"})${who} [L:${Number(det.liveness_score || 0).toFixed(2)}]`;
+        } else if (det.name && !det.name.startsWith("Unknown")) {
           if (det.marked) {
             color = "#22c55e";
             label = `${det.name} (${Number(det.score).toFixed(2)}) [Marked]`;
@@ -1156,6 +1443,10 @@ WEB_UI_HTML = """<!DOCTYPE html>
             if (data.status === "no_face") {
               clearOverlay();
               setStatus(`Enrolling ${data.name} (${data.captured}/${data.target}) — no face detected, look at camera.`);
+            } else if (data.status === "spoof_detected") {
+              drawDetections([], data.frame_width, data.frame_height, 3, data.bbox, `SPOOF BLOCKED (${data.spoof_type})`);
+              setStatus(`Proxy/spoof blocked during enrollment (${data.spoof_type}, live=${Number(data.liveness_score).toFixed(2)}) — use a real face!`);
+              await refreshState();
             } else if (data.status === "capturing") {
               drawDetections([], data.frame_width, data.frame_height, 3, data.bbox, `Enrolling ${data.name}: ${data.captured}/${data.target}`);
               setStatus(`Enrolling ${data.name}: captured ${data.captured}/${data.target} frames...`);
@@ -1172,8 +1463,13 @@ WEB_UI_HTML = """<!DOCTYPE html>
             const res = await fetch("/api/attendance/frame", { method: "POST", body: fd });
             const data = await res.json();
             drawDetections(data.detections, data.frame_width, data.frame_height, data.consecutive_required);
+            const spoofCount = (data.detections || []).filter((d) => d.spoof).length;
             if (data.status === "empty_db") {
-              setStatus("No faces enrolled yet — enter a name below and click Enroll.");
+              setStatus(spoofCount > 0 ? "SPOOF / PROXY blocked! Also no faces enrolled yet." : "No faces enrolled yet — enter a name below and click Enroll.");
+            } else if (spoofCount > 0) {
+              setStatus(`PROXY BLOCKED (${spoofCount} spoof face detected) — attendance NOT marked!`);
+              document.getElementById("spoofPill").textContent = `Spoofs Blocked: ${data.spoof_blocked_count || 0}`;
+              renderSpoofTable(data.recent_spoofs || []);
             } else if (data.newly_marked && data.newly_marked.length > 0) {
               setStatus(`Marked attendance: ${data.newly_marked.join(", ")}`);
               renderAttendanceTable(data.attendance_rows);
@@ -1195,22 +1491,30 @@ WEB_UI_HTML = """<!DOCTYPE html>
       await stopAllCameras();
       activeSource = "server";
       showStage("server");
+      const srcVal = cameraSourceInput.value.trim();
       const qs = new URLSearchParams({
         mode,
         name,
         target_frames: "15",
         t: String(Date.now()),
       });
+      if (srcVal && !srcVal.includes("***")) {
+        qs.set("source", srcVal);
+      }
       serverImgEl.src = `/api/server_camera/stream?${qs.toString()}`;
       setStatus(mode === "enroll"
-        ? `Laptop camera enrolling '${name}' (15 frames)...`
-        : "Laptop camera (Python) live — Attendance active.");
+        ? `Python/CCTV camera enrolling '${name}' (15 live frames)...`
+        : "Python/CCTV camera live — Anti-Spoof Attendance active.");
       serverPollTimer = setInterval(refreshState, 1200);
     }
 
     btnBrowserCam.onclick = startBrowserCamera;
     btnServerCam.onclick = () => startServerCamera("attendance");
     btnStopCam.onclick = stopAllCameras;
+    btnApplySource.onclick = async () => {
+      await pushSettings(true);
+      setStatus(`Camera source updated.`);
+    };
 
     btnEnrollLive.onclick = async () => {
       const name = enrollNameInput.value.trim();
@@ -1254,7 +1558,12 @@ WEB_UI_HTML = """<!DOCTYPE html>
       if (photoPreviewEl.complete) {
         drawDetections(data.detections, data.frame_width, data.frame_height, data.consecutive_required);
       }
-      setStatus(`Photo analyzed: ${data.detections.length} face(s) detected.`);
+      const spoofCount = (data.detections || []).filter((d) => d.spoof).length;
+      setStatus(
+        spoofCount > 0
+          ? `Photo analyzed: ${spoofCount} SPOOF / PROXY blocked out of ${data.detections.length} face(s)!`
+          : `Photo analyzed: ${data.detections.length} face(s) detected.`
+      );
       await refreshState();
       photoInput.value = "";
     };
@@ -1278,6 +1587,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
       fd.append("name", name);
       fd.append("target_frames", "1");
       fd.append("reset", "true");
+      fd.append("check_liveness", "false");
       fd.append("file", file);
       const res = await fetch("/api/enroll/frame", { method: "POST", body: fd });
       const data = await res.json();
@@ -1293,20 +1603,38 @@ WEB_UI_HTML = """<!DOCTYPE html>
       enrollPhotoInput.value = "";
     };
 
-    async function pushSettings() {
+    async function pushSettings(includeSource = false) {
       const threshold = parseFloat(thresholdSlider.value);
       const consecutive_required = parseInt(streakSlider.value, 10);
+      const liveness_enabled = Boolean(livenessToggle.checked);
+      const liveness_threshold = parseFloat(livenessSlider.value);
       thresholdVal.textContent = threshold.toFixed(2);
       streakVal.textContent = String(consecutive_required);
-      await fetch("/api/settings", {
+      livenessVal.textContent = liveness_threshold.toFixed(2);
+      const payload = {
+        threshold,
+        consecutive_required,
+        liveness_enabled,
+        liveness_threshold,
+      };
+      const rawSrc = cameraSourceInput.value.trim();
+      if (includeSource && rawSrc && !rawSrc.includes("***")) {
+        payload.camera_source = rawSrc;
+      }
+      const res = await fetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ threshold, consecutive_required }),
+        body: JSON.stringify(payload),
       });
+      if (res.ok && includeSource) {
+        renderState(await res.json());
+      }
     }
 
-    thresholdSlider.oninput = pushSettings;
-    streakSlider.oninput = pushSettings;
+    thresholdSlider.oninput = () => pushSettings(false);
+    streakSlider.oninput = () => pushSettings(false);
+    livenessSlider.oninput = () => pushSettings(false);
+    livenessToggle.onchange = () => pushSettings(false);
 
     document.getElementById("btnResetSession").onclick = async () => {
       const res = await fetch("/api/session/reset", { method: "POST" });
@@ -1332,4 +1660,6 @@ WEB_UI_HTML = """<!DOCTYPE html>
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    host = os.environ.get("HOST", "127.0.0.1")
+    port = int(os.environ.get("PORT", "8000"))
+    uvicorn.run(app, host=host, port=port)
