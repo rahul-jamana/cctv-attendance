@@ -1245,6 +1245,13 @@ __BASE_CSS__
       serverImgEl.style.display = kind === "server" ? "block" : "none";
       photoPreviewEl.style.display = kind === "photo" ? "block" : "none";
       btnStopCam.disabled = kind === "none" || kind === "photo";
+      if (kind === "server") {
+        btnServerCam.classList.add("btn-green");
+        btnBrowserCam.classList.remove("btn-green");
+      } else {
+        btnServerCam.classList.remove("btn-green");
+        btnBrowserCam.classList.add("btn-green");
+      }
     }
 
     function renderState(data) {
@@ -1746,6 +1753,15 @@ __BASE_CSS__
       serverImgEl.style.display = kind === "server" ? "block" : "none";
       photoPreviewEl.style.display = kind === "photo" ? "block" : "none";
       btnStopCam.disabled = kind === "none" || kind === "photo";
+      if (kind === "server") {
+        btnEnrollServer.classList.remove("btn-primary");
+        btnEnrollServer.classList.add("btn-green");
+        btnEnrollBrowser.classList.remove("btn-green");
+      } else {
+        btnEnrollServer.classList.remove("btn-green");
+        btnEnrollServer.classList.add("btn-primary");
+        btnEnrollBrowser.classList.add("btn-green");
+      }
     }
 
     function drawBox(x, y, w, h, label, color) {

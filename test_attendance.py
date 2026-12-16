@@ -69,6 +69,10 @@ class TestCameraAndRtspHelpers(unittest.TestCase):
         self.assertEqual(core.parse_camera_source("0"), 0)
         self.assertEqual(core.parse_camera_source("2"), 2)
         self.assertEqual(core.parse_camera_source(1), 1)
+        self.assertEqual(
+            core.parse_camera_source("rtsp://admin:bec@2020@192.168.1.70:554/Streaming/Channels/101"),
+            "rtsp://admin:bec%402020@192.168.1.70:554/Streaming/Channels/101",
+        )
 
         rtsp_url = "rtsp://admin:SuperSecret@192.168.1.50:554/Streaming/Channels/101"
         self.assertEqual(core.parse_camera_source(rtsp_url), rtsp_url)

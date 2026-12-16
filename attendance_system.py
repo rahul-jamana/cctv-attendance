@@ -114,6 +114,17 @@ def parse_camera_source(source: str | int | None = None) -> int | str:
         return WEBCAM_INDEX
     if raw.isdigit():
         return int(raw)
+
+    # Auto-encode raw '@' inside passwords (e.g. rtsp://admin:bec@2020@192.168.1.70:554/...)
+    if "://" in raw:
+        scheme, rest = raw.split("://", 1)
+        slash_idx = rest.find("/")
+        authority = rest if slash_idx == -1 else rest[:slash_idx]
+        tail = "" if slash_idx == -1 else rest[slash_idx:]
+        if authority.count("@") >= 2:
+            userinfo, hostport = authority.rsplit("@", 1)
+            userinfo = userinfo.replace("@", "%40")
+            raw = f"{scheme}://{userinfo}@{hostport}{tail}"
     return raw
 
 
