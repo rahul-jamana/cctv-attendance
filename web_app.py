@@ -46,6 +46,7 @@ class SettingsPayload(BaseModel):
     liveness_threshold: float = Field(
         default=core.LIVENESS_THRESHOLD, ge=0.10, le=0.95
     )
+    det_size: int = Field(default=480, ge=320, le=1280)
     camera_source: str | None = Field(default=None)
 
 
@@ -56,17 +57,45 @@ class AttendanceWebState:
         self,
         embeddings_path: str = core.EMBEDDINGS_FILE,
         attendance_path: str = core.ATTENDANCE_FILE,
+        settings_path: str | None = None,
     ) -> None:
         self.lock = threading.Lock()
         self.face_app = None
         self.liveness_detector = None
         self.embeddings_path = embeddings_path
         self.attendance_path = attendance_path
-        self.threshold = core.SIMILARITY_THRESHOLD
-        self.consecutive_required = core.CONSECUTIVE_FRAMES_REQUIRED
-        self.liveness_enabled = core.LIVENESS_ENABLED
-        self.liveness_threshold = core.LIVENESS_THRESHOLD
-        self.camera_source: int | str = core.CAMERA_SOURCE
+        if settings_path is not None:
+            self.settings_path: str | None = settings_path
+        elif embeddings_path == core.EMBEDDINGS_FILE:
+            self.settings_path = core.SETTINGS_FILE
+        else:
+            self.settings_path = None
+
+        saved = (
+            core.load_settings(self.settings_path)
+            if self.settings_path
+            else {}
+        )
+        self.threshold = float(saved.get("threshold", core.SIMILARITY_THRESHOLD))
+        self.consecutive_required = int(
+            saved.get("consecutive_required", core.CONSECUTIVE_FRAMES_REQUIRED)
+        )
+        self.liveness_enabled = bool(
+            saved.get("liveness_enabled", core.LIVENESS_ENABLED)
+        )
+        self.liveness_threshold = float(
+            saved.get("liveness_threshold", core.LIVENESS_THRESHOLD)
+        )
+        self.det_size = int(saved.get("det_size", 480))
+        if core.CAMERA_SOURCE_ENV:
+            self.camera_source: int | str = core.CAMERA_SOURCE
+        elif "camera_source" in saved:
+            self.camera_source = core.parse_camera_source(
+                str(saved["camera_source"])
+            )
+        else:
+            self.camera_source = core.CAMERA_SOURCE
+
         self.session_logged: set[str] = set()
         self.consecutive_counts: dict[str, int] = {}
         self.enroll_buffers: dict[str, list[np.ndarray]] = {}
@@ -75,11 +104,29 @@ class AttendanceWebState:
         self.server_cam_stop = threading.Event()
         self.server_cam_active = False
 
+    def persist_settings(self) -> None:
+        """Save current settings to ``settings.json`` when configured."""
+        if not self.settings_path:
+            return
+        core.save_settings(
+            {
+                "threshold": round(self.threshold, 2),
+                "consecutive_required": self.consecutive_required,
+                "liveness_enabled": self.liveness_enabled,
+                "liveness_threshold": round(self.liveness_threshold, 2),
+                "det_size": self.det_size,
+                "camera_source": str(self.camera_source),
+            },
+            self.settings_path,
+        )
+
     def get_face_app(self):
         """Lazily initialize InsightFace once so tests and server share it."""
         with self.lock:
             if self.face_app is None:
-                self.face_app = core.create_face_app()
+                self.face_app = core.create_face_app(
+                    det_size=(self.det_size, self.det_size)
+                )
             return self.face_app
 
     def get_liveness_detector(self):
@@ -130,6 +177,7 @@ def _record_spoof_events(events: list[dict[str, object]]) -> None:
 
 def _snapshot_state() -> dict[str, object]:
     """Return a JSON-serializable snapshot of enrolled DB and session log."""
+    _, ctx_id = core.get_execution_providers()
     with state.lock:
         db = core.load_embeddings(state.embeddings_path)
         return {
@@ -140,6 +188,8 @@ def _snapshot_state() -> dict[str, object]:
             "consecutive_required": state.consecutive_required,
             "liveness_enabled": state.liveness_enabled,
             "liveness_threshold": round(state.liveness_threshold, 2),
+            "det_size": state.det_size,
+            "device": "GPU (CUDA)" if ctx_id == 0 else "CPU",
             "camera_source": core.mask_stream_credentials(state.camera_source),
             "spoof_blocked_count": state.spoof_blocked_count,
             "recent_spoofs": list(reversed(state.spoof_events[-10:])),
@@ -186,11 +236,32 @@ def update_settings(payload: SettingsPayload) -> dict[str, object]:
         state.consecutive_required = int(payload.consecutive_required)
         state.liveness_enabled = bool(payload.liveness_enabled)
         state.liveness_threshold = float(payload.liveness_threshold)
+        new_det = int(payload.det_size)
+        if new_det != state.det_size:
+            state.det_size = new_det
+            if state.face_app is not None and hasattr(state.face_app, "prepare"):
+                _, ctx_id = core.get_execution_providers()
+                state.face_app.prepare(ctx_id=ctx_id, det_size=(new_det, new_det))
         if payload.camera_source is not None:
             state.camera_source = core.merge_masked_camera_source(
                 payload.camera_source, state.camera_source
             )
+        state.persist_settings()
     return _snapshot_state()
+
+
+@app.post("/api/camera/reboot")
+def reboot_camera() -> dict[str, str]:
+    """Reboot a network Hikvision CCTV camera via ISAPI to clear RTSP 500 errors."""
+    with state.lock:
+        source = state.camera_source
+    try:
+        msg = core.reboot_hikvision_camera(source)
+        return {"status": "ok", "message": msg}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Reboot failed: {exc}") from exc
 
 
 @app.post("/api/session/reset")
@@ -522,51 +593,139 @@ def _server_mjpeg_generator(
     clean_name = enroll_name.strip()
     captured_embs: list[np.ndarray] = []
 
+    # Async attendance inference state so video streams smoothly at ~15-20 FPS
+    # without stalling on CPU ONNX calls.
+    det_lock = threading.Lock()
+    latest_detections: list[dict[str, object]] = []
+    latest_det_ts = 0.0
+    latest_enrolled_count = 0
+    latest_marked_count = 0
+    latest_req_streak = state.consecutive_required
+    infer_busy = threading.Event()
+    first_attendance_done = False
+
+    def _run_attendance_pass(work_frame: np.ndarray) -> None:
+        nonlocal latest_detections, latest_det_ts, latest_enrolled_count, latest_marked_count, latest_req_streak
+        try:
+            with state.lock:
+                db = core.load_embeddings(state.embeddings_path)
+                threshold = state.threshold
+                req_streak = state.consecutive_required
+                liv_enabled = state.liveness_enabled
+                liv_thresh = state.liveness_threshold
+                att_path = state.attendance_path
+                live_det = (
+                    (liveness_detector or state.get_liveness_detector())
+                    if liv_enabled
+                    else None
+                )
+                counts_copy = dict(state.consecutive_counts)
+                logged_copy = set(state.session_logged)
+
+            if not db:
+                with det_lock:
+                    latest_detections = []
+                    latest_det_ts = time.monotonic()
+                    latest_enrolled_count = 0
+                    latest_marked_count = len(logged_copy)
+                    latest_req_streak = req_streak
+                return
+
+            # Downscale >960px frames for faster CPU inference and tighter box sync
+            infer_frame = work_frame
+            scale_back = 1.0
+            if work_frame.shape[1] > 960:
+                scale_back = float(work_frame.shape[1]) / 960.0
+                infer_frame = cv2.resize(
+                    work_frame,
+                    (960, max(1, int(work_frame.shape[0] / scale_back))),
+                )
+
+            new_spoofs: list[dict[str, object]] = []
+            dets, newly_marked = core.process_attendance_frame(
+                frame=infer_frame,
+                face_app=face_app,
+                db=db,
+                consecutive_counts=counts_copy,
+                session_logged=logged_copy,
+                threshold=threshold,
+                consecutive_required=req_streak,
+                attendance_path=att_path,
+                liveness_detector=live_det,
+                liveness_threshold=liv_thresh,
+                require_liveness=liv_enabled,
+                spoof_events=new_spoofs,
+            )
+            if scale_back != 1.0:
+                for det in dets:
+                    x1, y1, x2, y2 = det["bbox"]  # type: ignore[misc]
+                    det["bbox"] = (
+                        int(x1 * scale_back),
+                        int(y1 * scale_back),
+                        int(x2 * scale_back),
+                        int(y2 * scale_back),
+                    )
+            with state.lock:
+                state.consecutive_counts.clear()
+                state.consecutive_counts.update(counts_copy)
+                state.session_logged.update(newly_marked)
+                _record_spoof_events(new_spoofs)
+                marked_now = len(state.session_logged)
+
+            with det_lock:
+                latest_detections = dets
+                latest_det_ts = time.monotonic()
+                latest_enrolled_count = len(db)
+                latest_marked_count = marked_now
+                latest_req_streak = req_streak
+        finally:
+            infer_busy.clear()
+
     try:
         while not state.server_cam_stop.is_set():
             ret, frame = stream.read(timeout=1.0)
             if not ret or frame is None:
-                time.sleep(0.03)
+                time.sleep(0.02)
                 continue
 
-            with state.lock:
-                live_det = (
-                    liveness_detector
-                    if state.liveness_enabled
-                    else None
-                )
-                if live_det is None and state.liveness_enabled:
-                    live_det = state.get_liveness_detector()
+            if current_mode == "enroll" and clean_name:
+                with state.lock:
+                    live_det = (
+                        (liveness_detector or state.get_liveness_detector())
+                        if state.liveness_enabled
+                        else None
+                    )
+                    liv_thresh = state.liveness_threshold
 
-                if current_mode == "enroll" and clean_name:
-                    faces = face_app.get(frame)
-                    if not faces:
-                        core._draw_label(
+                faces = face_app.get(frame)
+                if not faces:
+                    core._draw_label(
+                        frame,
+                        "No face detected - look at camera",
+                        (20, 35),
+                        (0, 0, 255),
+                        0.7,
+                    )
+                else:
+                    largest = max(faces, key=core._bbox_area)
+                    x1, y1, x2, y2 = core._clamp_bbox(
+                        largest.bbox, frame.shape
+                    )
+                    is_real = True
+                    live_score = 1.0
+                    spoof_type = "Disabled"
+                    if live_det is not None:
+                        live_info = live_det.predict(
                             frame,
-                            "No face detected - look at camera",
-                            (20, 35),
-                            (0, 0, 255),
-                            0.7,
+                            largest.bbox,
+                            threshold=liv_thresh,
                         )
-                    else:
-                        largest = max(faces, key=core._bbox_area)
-                        x1, y1, x2, y2 = core._clamp_bbox(
-                            largest.bbox, frame.shape
-                        )
-                        is_real = True
-                        live_score = 1.0
-                        spoof_type = "Disabled"
-                        if live_det is not None:
-                            live_info = live_det.predict(
-                                frame,
-                                largest.bbox,
-                                threshold=state.liveness_threshold,
-                            )
-                            is_real = bool(live_info["is_real"])
-                            live_score = float(live_info["liveness_score"])
-                            spoof_type = str(live_info["spoof_type"])
+                        is_real = bool(live_info["is_real"])
+                        live_score = float(live_info["liveness_score"])
+                        spoof_type = str(live_info["spoof_type"])
 
-                        if not is_real:
+                    if not is_real:
+                        with state.lock:
                             _record_spoof_events(
                                 [
                                     {
@@ -578,81 +737,82 @@ def _server_mjpeg_generator(
                                     }
                                 ]
                             )
-                            cv2.rectangle(
-                                frame, (x1, y1), (x2, y2), (0, 0, 255), 2
-                            )
-                            core._draw_label(
-                                frame,
-                                f"SPOOF BLOCKED ({spoof_type} {live_score:.2f})",
-                                (20, 35),
-                                (0, 0, 255),
-                                0.7,
-                            )
-                        else:
-                            emb = core._extract_embedding(largest)
-                            if emb is not None:
-                                captured_embs.append(emb)
-                                cv2.rectangle(
-                                    frame, (x1, y1), (x2, y2), (0, 255, 0), 2
-                                )
-                            core._draw_label(
-                                frame,
-                                f"Enrolling {clean_name}: "
-                                f"{len(captured_embs)}/{target_frames}",
-                                (20, 35),
-                                (0, 255, 0),
-                                0.8,
-                            )
-                    if len(captured_embs) >= target_frames:
-                        template = core.average_normalized_embedding(
-                            captured_embs
+                        cv2.rectangle(
+                            frame, (x1, y1), (x2, y2), (0, 0, 255), 2
                         )
-                        if template is not None:
+                        core._draw_label(
+                            frame,
+                            f"SPOOF BLOCKED ({spoof_type} {live_score:.2f})",
+                            (20, 35),
+                            (0, 0, 255),
+                            0.7,
+                        )
+                    else:
+                        emb = core._extract_embedding(largest)
+                        if emb is not None:
+                            captured_embs.append(emb)
+                            cv2.rectangle(
+                                frame, (x1, y1), (x2, y2), (0, 255, 0), 2
+                            )
+                        core._draw_label(
+                            frame,
+                            f"Enrolling {clean_name}: "
+                            f"{len(captured_embs)}/{target_frames}",
+                            (20, 35),
+                            (0, 255, 0),
+                            0.8,
+                        )
+                if len(captured_embs) >= target_frames:
+                    template = core.average_normalized_embedding(captured_embs)
+                    if template is not None:
+                        with state.lock:
                             db = core.load_embeddings(state.embeddings_path)
                             db[clean_name] = template
                             core.save_embeddings(db, state.embeddings_path)
-                        captured_embs.clear()
-                        current_mode = "attendance"
+                    captured_embs.clear()
+                    current_mode = "attendance"
+            else:
+                if not first_attendance_done:
+                    infer_busy.set()
+                    _run_attendance_pass(frame.copy())
+                    first_attendance_done = True
+                elif not infer_busy.is_set():
+                    infer_busy.set()
+                    threading.Thread(
+                        target=_run_attendance_pass,
+                        args=(frame.copy(),),
+                        daemon=True,
+                    ).start()
+
+                with det_lock:
+                    box_fresh = (time.monotonic() - latest_det_ts) <= 0.65
+                    dets_snap = list(latest_detections) if box_fresh else []
+                    enrolled_cnt = latest_enrolled_count
+                    marked_cnt = latest_marked_count
+                    req_streak = latest_req_streak
+
+                if enrolled_cnt == 0:
+                    core._draw_label(
+                        frame,
+                        "No enrolled faces yet - open /register to add people",
+                        (20, 35),
+                        (0, 200, 255),
+                        0.65,
+                    )
                 else:
-                    db = core.load_embeddings(state.embeddings_path)
-                    if not db:
-                        core._draw_label(
-                            frame,
-                            "No enrolled faces yet - enter a name & Enroll",
-                            (20, 35),
-                            (0, 200, 255),
-                            0.65,
-                        )
-                    else:
-                        new_spoofs: list[dict[str, object]] = []
-                        detections, _ = core.process_attendance_frame(
-                            frame=frame,
-                            face_app=face_app,
-                            db=db,
-                            consecutive_counts=state.consecutive_counts,
-                            session_logged=state.session_logged,
-                            threshold=state.threshold,
-                            consecutive_required=state.consecutive_required,
-                            attendance_path=state.attendance_path,
-                            liveness_detector=live_det,
-                            liveness_threshold=state.liveness_threshold,
-                            require_liveness=state.liveness_enabled,
-                            spoof_events=new_spoofs,
-                        )
-                        _record_spoof_events(new_spoofs)
-                        hud_src = (
-                            "RTSP CCTV"
-                            if core.is_network_stream(raw_source)
-                            else "Server Camera"
-                        )
-                        core.annotate_attendance_frame(
-                            frame=frame,
-                            detections=detections,
-                            enrolled_count=len(db),
-                            marked_count=len(state.session_logged),
-                            consecutive_required=state.consecutive_required,
-                            hud_hint=hud_src,
-                        )
+                    hud_src = (
+                        "RTSP/CCTV"
+                        if core.is_network_stream(raw_source)
+                        else "Server Camera"
+                    )
+                    core.annotate_attendance_frame(
+                        frame=frame,
+                        detections=dets_snap,
+                        enrolled_count=enrolled_cnt,
+                        marked_count=marked_cnt,
+                        consecutive_required=req_streak,
+                        hud_hint=hud_src,
+                    )
 
             display_frame = frame
             if frame.shape[1] > 960:
@@ -669,7 +829,7 @@ def _server_mjpeg_generator(
                     + encoded.tobytes()
                     + b"\r\n"
                 )
-            time.sleep(0.02)
+            time.sleep(0.05)
     finally:
         stream.release()
         state.server_cam_active = False
@@ -1095,6 +1255,7 @@ __BASE_CSS__
         <div class="source-row">
           <input type="text" id="cameraSourceInput" placeholder="Camera source: 0 or rtsp://user:pass@192.168.1.50:554/Streaming/Channels/101" value="0" />
           <button id="btnApplySource" type="button">Set Source</button>
+          <button id="btnRebootCam" type="button" title="Reboot Hikvision CCTV if RTSP 554 is stuck">Reboot CCTV</button>
         </div>
 
         <div class="stage-wrap">
@@ -1143,6 +1304,17 @@ __BASE_CSS__
               <strong id="streakVal">3</strong>
             </div>
             <input type="range" id="streakSlider" min="1" max="10" step="1" value="3" />
+          </div>
+          <div class="slider-group">
+            <div class="slider-label">
+              <span>Detection Speed / Resolution</span>
+              <strong id="detSizeVal">480px (Fast)</strong>
+            </div>
+            <select id="detSizeSelect" style="width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: #090e1a; color: var(--text);">
+              <option value="480" selected>480px — Fast CPU (Doorway / Close)</option>
+              <option value="640">640px — Balanced</option>
+              <option value="960">960px — Distant / Wide Classroom</option>
+            </select>
           </div>
         </section>
 
@@ -1225,6 +1397,9 @@ __BASE_CSS__
     const livenessVal = document.getElementById("livenessVal");
     const cameraSourceInput = document.getElementById("cameraSourceInput");
     const btnApplySource = document.getElementById("btnApplySource");
+    const btnRebootCam = document.getElementById("btnRebootCam");
+    const detSizeSelect = document.getElementById("detSizeSelect");
+    const detSizeVal = document.getElementById("detSizeVal");
 
     let activeSource = "none"; // "none" | "browser" | "server" | "photo"
     let mediaStream = null;
@@ -1268,6 +1443,13 @@ __BASE_CSS__
       if (data.liveness_threshold !== undefined) {
         livenessSlider.value = data.liveness_threshold;
         livenessVal.textContent = Number(data.liveness_threshold).toFixed(2);
+      }
+      if (data.det_size !== undefined) {
+        detSizeSelect.value = String(data.det_size);
+        detSizeVal.textContent = data.det_size <= 480 ? `${data.det_size}px (Fast)` : `${data.det_size}px`;
+      }
+      if (data.device) {
+        document.getElementById("modelPill").textContent = `Model: ${data.model_pack} (${data.device} · ${data.det_size || 480}px)`;
       }
       if (data.camera_source !== undefined && document.activeElement !== cameraSourceInput) {
         cameraSourceInput.value = String(data.camera_source);
@@ -1521,6 +1703,13 @@ __BASE_CSS__
       await pushSettings(true);
       setStatus(`Camera source updated.`);
     };
+    btnRebootCam.onclick = async () => {
+      setStatus("Sending reboot command to CCTV camera...");
+      await stopAllCameras();
+      const res = await fetch("/api/camera/reboot", { method: "POST" });
+      const data = await res.json();
+      setStatus(res.ok ? data.message : `Reboot failed: ${data.detail || "Unknown error"}`);
+    };
 
     photoInput.onchange = async (e) => {
       const file = e.target.files[0];
@@ -1555,14 +1744,17 @@ __BASE_CSS__
       const consecutive_required = parseInt(streakSlider.value, 10);
       const liveness_enabled = Boolean(livenessToggle.checked);
       const liveness_threshold = parseFloat(livenessSlider.value);
+      const det_size = parseInt(detSizeSelect.value, 10);
       thresholdVal.textContent = threshold.toFixed(2);
       streakVal.textContent = String(consecutive_required);
       livenessVal.textContent = liveness_threshold.toFixed(2);
+      detSizeVal.textContent = det_size <= 480 ? `${det_size}px (Fast)` : `${det_size}px`;
       const payload = {
         threshold,
         consecutive_required,
         liveness_enabled,
         liveness_threshold,
+        det_size,
       };
       const rawSrc = cameraSourceInput.value.trim();
       if (includeSource && rawSrc) {
@@ -1582,6 +1774,7 @@ __BASE_CSS__
     streakSlider.oninput = () => pushSettings(false);
     livenessSlider.oninput = () => pushSettings(false);
     livenessToggle.onchange = () => pushSettings(false);
+    detSizeSelect.onchange = () => pushSettings(false);
 
     document.getElementById("btnResetSession").onclick = async () => {
       const res = await fetch("/api/session/reset", { method: "POST" });
@@ -1723,6 +1916,9 @@ __BASE_CSS__
     const btnStopCam = document.getElementById("btnStopCam");
     const cameraSourceInput = document.getElementById("cameraSourceInput");
     const btnApplySource = document.getElementById("btnApplySource");
+    const btnRebootCam = document.getElementById("btnRebootCam");
+    const detSizeSelect = document.getElementById("detSizeSelect");
+    const detSizeVal = document.getElementById("detSizeVal");
     const enrollProgressTrack = document.getElementById("enrollProgressTrack");
     const enrollProgressFill = document.getElementById("enrollProgressFill");
     const statusText = document.getElementById("statusText");

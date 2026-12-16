@@ -8,3 +8,4 @@ __pycache__/
 # Local runtime outputs (biometric embeddings & attendance records)
 embeddings.pkl
 attendance.csv
+settings.json

@@ -649,6 +649,66 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
                 self.assertIn("/api/enroll/frame", res_reg.text)
                 self.assertIn('href="/"', res_reg.text)
 
+    def test_settings_json_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = os.path.join(tmp, "settings.json")
+            st1 = web_app.AttendanceWebState(
+                embeddings_path=os.path.join(tmp, "embeddings.pkl"),
+                attendance_path=os.path.join(tmp, "attendance.csv"),
+                settings_path=settings_file,
+            )
+            with patch.object(web_app, "state", st1):
+                client = TestClient(web_app.app)
+                res = client.post(
+                    "/api/settings",
+                    json={
+                        "threshold": 0.44,
+                        "consecutive_required": 2,
+                        "liveness_enabled": True,
+                        "liveness_threshold": 0.48,
+                        "camera_source": "rtsp://admin:bec@2020@192.168.1.70:554/Streaming/Channels/101",
+                    },
+                )
+                self.assertEqual(res.status_code, 200)
+
+            st2 = web_app.AttendanceWebState(
+                embeddings_path=os.path.join(tmp, "embeddings.pkl"),
+                attendance_path=os.path.join(tmp, "attendance.csv"),
+                settings_path=settings_file,
+            )
+            self.assertAlmostEqual(st2.threshold, 0.44)
+            self.assertEqual(st2.consecutive_required, 2)
+            self.assertAlmostEqual(st2.liveness_threshold, 0.48)
+            self.assertEqual(
+                st2.camera_source,
+                "rtsp://admin:bec%402020@192.168.1.70:554/Streaming/Channels/101",
+            )
+
+    def test_det_size_providers_and_reboot_validation(self) -> None:
+        providers, ctx_id = core.get_execution_providers()
+        self.assertIn("CPUExecutionProvider", providers)
+        self.assertIn(ctx_id, (-1, 0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = os.path.join(tmp, "settings.json")
+            st = web_app.AttendanceWebState(
+                embeddings_path=os.path.join(tmp, "embeddings.pkl"),
+                attendance_path=os.path.join(tmp, "attendance.csv"),
+                settings_path=settings_file,
+            )
+            st.camera_source = 0
+            with patch.object(web_app, "state", st):
+                client = TestClient(web_app.app)
+                res = client.post(
+                    "/api/settings",
+                    json={"threshold": 0.40, "consecutive_required": 3, "det_size": 640},
+                )
+                self.assertEqual(res.status_code, 200)
+                self.assertEqual(res.json()["det_size"], 640)
+
+                reboot_res = client.post("/api/camera/reboot")
+                self.assertEqual(reboot_res.status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

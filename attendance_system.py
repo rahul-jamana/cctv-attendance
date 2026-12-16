@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
+import json
 import os
 import pickle
 import re
@@ -53,6 +54,7 @@ from insightface.app import FaceAnalysis
 # ---------------------------------------------------------------------------
 EMBEDDINGS_FILE = "embeddings.pkl"
 ATTENDANCE_FILE = "attendance.csv"
+SETTINGS_FILE = "settings.json"
 
 # InsightFace's lightweight model pack (~30 MB): combines SCRFD face detection
 # (det_500m) and MobileFaceNet ArcFace 512-D recognition (w600k_mbf) for CPU.
@@ -274,23 +276,81 @@ class HttpSnapshotCapture:
 CAMERA_SOURCE: int | str = parse_camera_source(None)
 
 
+def load_settings(filepath: str = SETTINGS_FILE) -> dict[str, object]:
+    """Load saved camera and threshold settings from ``settings.json``."""
+    if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
+        return {}
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_settings(
+    settings: dict[str, object],
+    filepath: str = SETTINGS_FILE,
+) -> None:
+    """Persist camera and threshold settings atomically to ``settings.json``."""
+    tmp_path = f"{filepath}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(settings, f, indent=2)
+    os.replace(tmp_path, filepath)
+
+
+def get_execution_providers() -> tuple[list[str], int]:
+    """Return ONNX Runtime providers and ctx_id, preferring CUDA GPU if available."""
+    available = ort.get_available_providers()
+    if "CUDAExecutionProvider" in available:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"], 0
+    return ["CPUExecutionProvider"], -1
+
+
+def reboot_hikvision_camera(source: int | str, timeout: float = 5.0) -> str:
+    """Trigger a Hikvision ISAPI camera reboot to clear wedged RTSP streams."""
+    parsed = parse_camera_source(source)
+    if not isinstance(parsed, str) or not is_network_stream(parsed):
+        raise ValueError("Reboot is only supported for network CCTV camera URLs.")
+
+    parts = urllib.parse.urlsplit(parsed)
+    host = parts.hostname or ""
+    if not host:
+        raise ValueError("Invalid camera URL: missing host.")
+    if ":" in host:
+        host = f"[{host}]"
+    reboot_url = urllib.parse.urlunsplit(("http", host, "/ISAPI/System/reboot", "", ""))
+
+    handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+    if parts.username is not None:
+        user = urllib.parse.unquote(parts.username)
+        pwd = urllib.parse.unquote(parts.password or "")
+        mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+        mgr.add_password(None, reboot_url, user, pwd)
+        handlers.append(urllib.request.HTTPDigestAuthHandler(mgr))
+        handlers.append(urllib.request.HTTPBasicAuthHandler(mgr))
+
+    opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(reboot_url, data=b"", method="PUT")
+    with opener.open(req, timeout=timeout) as resp:
+        return f"Reboot triggered on {host} (HTTP {resp.status}). Wait ~30s."
+
+
 def create_face_app(
     det_size: tuple[int, int] = DETECTION_SIZE,
 ) -> FaceAnalysis:
-    """Initialize and prepare the InsightFace buffalo_sc CPU pipeline."""
+    """Initialize and prepare the InsightFace buffalo_sc pipeline (GPU or CPU)."""
+    providers, ctx_id = get_execution_providers()
+    device_label = "GPU (CUDA)" if ctx_id == 0 else "CPU"
     print(
-        f"Loading InsightFace '{MODEL_PACK}' on CPU "
-        "(first run downloads ~30 MB)..."
+        f"Loading InsightFace '{MODEL_PACK}' on {device_label} "
+        f"(det_size={det_size})..."
     )
-    # Explicitly request CPUExecutionProvider so ONNX Runtime runs cleanly on
-    # standard laptops without GPU/CUDA drivers.
     face_app = FaceAnalysis(
         name=MODEL_PACK,
-        providers=["CPUExecutionProvider"],
+        providers=providers,
     )
-    # ctx_id=-1 enforces CPU mode; det_size=(640, 640) gives reliable detection
-    # across multiple faces at typical webcam distances (increase for distant CCTV).
-    face_app.prepare(ctx_id=-1, det_size=det_size)
+    face_app.prepare(ctx_id=ctx_id, det_size=det_size)
     return face_app
 
 
@@ -352,7 +412,7 @@ class FaceLivenessDetector:
         if not model_specs:
             raise ValueError("At least one anti-spoofing ONNX model is required.")
 
-        selected_providers = providers or ["CPUExecutionProvider"]
+        selected_providers = providers or get_execution_providers()[0]
         self._models: list[
             tuple[ort.InferenceSession, str, str, tuple[int, int], float]
         ] = []
@@ -837,6 +897,10 @@ def process_attendance_frame(
                 continue
             matched_name, best_score = _find_best_match(emb, db, threshold)
             clamped_bbox = _clamp_bbox(face.bbox, frame.shape)
+            if (clamped_bbox[2] - clamped_bbox[0]) < 24 or (
+                clamped_bbox[3] - clamped_bbox[1]
+            ) < 24:
+                continue
 
             if require_liveness and detector is not None:
                 live_info = detector.predict(  # type: ignore[attr-defined]
