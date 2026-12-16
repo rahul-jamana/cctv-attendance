@@ -33,9 +33,11 @@ import contextlib
 import csv
 import os
 import pickle
+import re
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
@@ -77,7 +79,7 @@ CONSECUTIVE_FRAMES_REQUIRED = 3
 
 # Anti-spoofing (liveness) settings to block mobile phone / photo proxy attacks.
 LIVENESS_ENABLED = True
-LIVENESS_THRESHOLD = 0.55
+LIVENESS_THRESHOLD = 0.45
 ANTI_SPOOF_MODELS_DIR = os.environ.get(
     "ANTI_SPOOF_MODELS_DIR",
     os.path.join(os.path.expanduser("~"), ".insightface", "models", "anti_spoof"),
@@ -139,6 +141,123 @@ def mask_stream_credentials(source: int | str) -> str:
     return urllib.parse.urlunsplit(
         (parsed.scheme, f"{auth}{host}{port}", parsed.path, parsed.query, parsed.fragment)
     )
+
+
+def merge_masked_camera_source(
+    new_source: str | int,
+    existing_source: str | int,
+) -> int | str:
+    """Preserve stored credentials if the UI submits a ``***``-masked URL."""
+    parsed_new = parse_camera_source(new_source)
+    if (
+        not isinstance(parsed_new, str)
+        or not is_network_stream(parsed_new)
+        or not isinstance(existing_source, str)
+        or not is_network_stream(existing_source)
+    ):
+        return parsed_new
+
+    new_parts = urllib.parse.urlsplit(parsed_new)
+    if new_parts.password != "***":
+        return parsed_new
+
+    old_parts = urllib.parse.urlsplit(existing_source)
+    if (
+        old_parts.password
+        and new_parts.hostname == old_parts.hostname
+        and new_parts.username == old_parts.username
+    ):
+        host = new_parts.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        port = f":{new_parts.port}" if new_parts.port else ""
+        user = new_parts.username or ""
+        auth = f"{user}:{old_parts.password}@" if user else f"{old_parts.password}@"
+        return urllib.parse.urlunsplit(
+            (new_parts.scheme, f"{auth}{host}{port}", new_parts.path, new_parts.query, new_parts.fragment)
+        )
+    return parsed_new
+
+
+def _hikvision_snapshot_url(rtsp_url: str) -> str | None:
+    """Derive Hikvision ISAPI JPEG snapshot URL from an RTSP channel URL."""
+    parts = urllib.parse.urlsplit(rtsp_url)
+    match = re.search(r"/Streaming/Channels/(\d+)", parts.path, re.IGNORECASE)
+    if not match:
+        return None
+    channel_id = match.group(1)
+    host = parts.hostname or ""
+    if not host:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    auth = ""
+    if parts.username is not None:
+        pwd = f":{parts.password}" if parts.password is not None else ""
+        auth = f"{parts.username}{pwd}@"
+    return urllib.parse.urlunsplit(
+        ("http", f"{auth}{host}", f"/ISAPI/Streaming/channels/{channel_id}/picture", "", "")
+    )
+
+
+class HttpSnapshotCapture:
+    """OpenCV-compatible capture polling an HTTP/ISAPI JPEG snapshot endpoint."""
+
+    def __init__(self, url: str, timeout: float = 4.0) -> None:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        port = f":{parts.port}" if parts.port else ""
+        clean_url = urllib.parse.urlunsplit(
+            (parts.scheme, f"{host}{port}", parts.path, parts.query, parts.fragment)
+        )
+        self._url = clean_url
+        self._timeout = timeout
+        self._opened = False
+
+        handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+        if parts.username is not None:
+            user = urllib.parse.unquote(parts.username)
+            pwd = urllib.parse.unquote(parts.password or "")
+            mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+            mgr.add_password(None, clean_url, user, pwd)
+            handlers.append(urllib.request.HTTPDigestAuthHandler(mgr))
+            handlers.append(urllib.request.HTTPBasicAuthHandler(mgr))
+        self._opener = urllib.request.build_opener(*handlers)
+
+        ok, frame = self.read()
+        self._first_frame = frame if ok else None
+        self._opened = bool(ok and frame is not None)
+
+    def isOpened(self) -> bool:
+        return self._opened
+
+    def set(self, _prop: int, _value: float) -> bool:
+        return True
+
+    def grab(self) -> bool:
+        return self._opened
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        if getattr(self, "_first_frame", None) is not None:
+            frame = self._first_frame
+            self._first_frame = None
+            return True, frame
+        try:
+            with self._opener.open(self._url, timeout=self._timeout) as resp:
+                raw = resp.read()
+            arr = np.frombuffer(raw, dtype=np.uint8)
+            frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if frame is None:
+                return False, None
+            return True, frame
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError, cv2.error):
+            return False, None
+
+    def release(self) -> None:
+        self._opened = False
+        self._first_frame = None
 
 
 CAMERA_SOURCE: int | str = parse_camera_source(None)
@@ -377,12 +496,27 @@ def _clamp_bbox(
     return x1, y1, x2, y2
 
 
-def _open_webcam(source: int | str = WEBCAM_INDEX) -> cv2.VideoCapture:
-    """Open a local webcam index or RTSP/network CCTV stream and verify it works."""
+def _open_webcam(source: int | str = WEBCAM_INDEX) -> cv2.VideoCapture | HttpSnapshotCapture:
+    """Open a local webcam index, RTSP CCTV stream, or HTTP snapshot stream."""
     parsed = parse_camera_source(source)
+    if isinstance(parsed, str) and parsed.lower().startswith(("http://", "https://")):
+        lower_path = urllib.parse.urlsplit(parsed).path.lower()
+        if lower_path.endswith(("/picture", ".jpg", ".jpeg")):
+            snap = HttpSnapshotCapture(parsed)
+            if snap.isOpened():
+                return snap
+            snap.release()
+            safe_source = mask_stream_credentials(parsed)
+            raise RuntimeError(
+                f"Unable to open HTTP snapshot stream '{safe_source}'."
+            )
+
     if is_network_stream(parsed):
-        # Force TCP transport over RTSP to prevent UDP packet-loss smearing.
-        os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+        # Force TCP + low-delay FFmpeg options to minimize RTSP buffering lag.
+        os.environ.setdefault(
+            "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+            "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|stimeout;5000000",
+        )
         cap = cv2.VideoCapture(parsed, cv2.CAP_FFMPEG)
     else:
         cap = cv2.VideoCapture(parsed)
@@ -392,6 +526,18 @@ def _open_webcam(source: int | str = WEBCAM_INDEX) -> cv2.VideoCapture:
 
     if not cap.isOpened():
         cap.release()
+        # Fallback for Hikvision cameras whose RTSP daemon returns 500 SETUP error.
+        if isinstance(parsed, str) and parsed.lower().startswith("rtsp://"):
+            snap_url = _hikvision_snapshot_url(parsed)
+            if snap_url:
+                snap = HttpSnapshotCapture(snap_url)
+                if snap.isOpened():
+                    print(
+                        "[CAMERA] RTSP stream unavailable; using HTTP snapshot "
+                        f"stream '{mask_stream_credentials(snap_url)}'"
+                    )
+                    return snap
+                snap.release()
         safe_source = mask_stream_credentials(parsed)
         raise RuntimeError(
             f"Unable to open camera source '{safe_source}'. "
@@ -488,7 +634,8 @@ class ThreadedVideoStream:
         """Stop the background reader and release the underlying camera handle."""
         self._stop_event.set()
         if self._thread.is_alive():
-            self._thread.join(timeout=1.5)
+            with contextlib.suppress(RuntimeError):
+                self._thread.join(timeout=1.5)
         with contextlib.suppress(cv2.error, AttributeError, OSError):
             self._cap.release()
 

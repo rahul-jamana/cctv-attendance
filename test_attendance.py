@@ -80,6 +80,19 @@ class TestCameraAndRtspHelpers(unittest.TestCase):
         self.assertNotIn("SuperSecret", masked)
         self.assertIn("admin:***@192.168.1.50:554", masked)
 
+        merged = core.merge_masked_camera_source(
+            "rtsp://admin:***@192.168.1.50:554/Streaming/Channels/102",
+            rtsp_url,
+        )
+        self.assertEqual(
+            merged,
+            "rtsp://admin:SuperSecret@192.168.1.50:554/Streaming/Channels/102",
+        )
+        self.assertEqual(
+            core._hikvision_snapshot_url(rtsp_url),
+            "http://admin:SuperSecret@192.168.1.50/ISAPI/Streaming/channels/101/picture",
+        )
+
     def test_threaded_video_stream_reads_latest_and_reconnects(self) -> None:
         class _MockCap:
             def __init__(self, seq_start: int, fail_after: int | None = None) -> None:

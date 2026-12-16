@@ -187,7 +187,9 @@ def update_settings(payload: SettingsPayload) -> dict[str, object]:
         state.liveness_enabled = bool(payload.liveness_enabled)
         state.liveness_threshold = float(payload.liveness_threshold)
         if payload.camera_source is not None:
-            state.camera_source = core.parse_camera_source(payload.camera_source)
+            state.camera_source = core.merge_masked_camera_source(
+                payload.camera_source, state.camera_source
+            )
     return _snapshot_state()
 
 
@@ -496,7 +498,7 @@ def _server_mjpeg_generator(
     state.server_cam_stop.clear()
     state.server_cam_active = True
     raw_source = (
-        core.parse_camera_source(source_override)
+        core.merge_masked_camera_source(source_override, state.camera_source)
         if source_override is not None and source_override.strip()
         else state.camera_source
     )
@@ -652,8 +654,14 @@ def _server_mjpeg_generator(
                             hud_hint=hud_src,
                         )
 
+            display_frame = frame
+            if frame.shape[1] > 960:
+                scale = 960.0 / float(frame.shape[1])
+                display_frame = cv2.resize(
+                    frame, (960, max(1, int(frame.shape[0] * scale)))
+                )
             ok, encoded = cv2.imencode(
-                ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 82]
+                ".jpg", display_frame, [cv2.IMWRITE_JPEG_QUALITY, 75]
             )
             if ok:
                 yield (
@@ -1118,9 +1126,9 @@ __BASE_CSS__
           <div class="slider-group">
             <div class="slider-label">
               <span>Liveness Threshold (Real Face Min)</span>
-              <strong id="livenessVal">0.55</strong>
+              <strong id="livenessVal">0.45</strong>
             </div>
-            <input type="range" id="livenessSlider" min="0.20" max="0.90" step="0.01" value="0.55" />
+            <input type="range" id="livenessSlider" min="0.20" max="0.90" step="0.01" value="0.45" />
           </div>
           <div class="slider-group">
             <div class="slider-label">
@@ -1489,7 +1497,7 @@ __BASE_CSS__
         target_frames: "15",
         t: String(Date.now()),
       });
-      if (srcVal && !srcVal.includes("***")) {
+      if (srcVal) {
         qs.set("source", srcVal);
       }
       serverImgEl.src = `/api/server_camera/stream?${qs.toString()}`;
@@ -1550,7 +1558,7 @@ __BASE_CSS__
         liveness_threshold,
       };
       const rawSrc = cameraSourceInput.value.trim();
-      if (includeSource && rawSrc && !rawSrc.includes("***")) {
+      if (includeSource && rawSrc) {
         payload.camera_source = rawSrc;
       }
       const res = await fetch("/api/settings", {
@@ -1721,7 +1729,7 @@ __BASE_CSS__
       threshold: 0.40,
       consecutive_required: 3,
       liveness_enabled: true,
-      liveness_threshold: 0.55,
+      liveness_threshold: 0.45,
     };
 
     function setStatus(msg) {
@@ -1847,7 +1855,7 @@ __BASE_CSS__
 
     btnApplySource.onclick = async () => {
       const rawSrc = cameraSourceInput.value.trim();
-      if (!rawSrc || rawSrc.includes("***")) return;
+      if (!rawSrc) return;
       const res = await fetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1954,7 +1962,7 @@ __BASE_CSS__
         target_frames: "15",
         t: String(Date.now()),
       });
-      if (srcVal && !srcVal.includes("***")) {
+      if (srcVal) {
         qs.set("source", srcVal);
       }
       serverImgEl.src = `/api/server_camera/stream?${qs.toString()}`;
