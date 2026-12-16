@@ -162,8 +162,14 @@ app = FastAPI(title="Face Recognition Attendance Web App", lifespan=lifespan)
 
 @app.get("/", response_class=HTMLResponse)
 def index() -> HTMLResponse:
-    """Serve the interactive single-page web UI."""
+    """Serve the live attendance monitoring web UI."""
     return HTMLResponse(content=WEB_UI_HTML)
+
+
+@app.get("/register", response_class=HTMLResponse)
+def register_page() -> HTMLResponse:
+    """Serve the dedicated face registration web UI."""
+    return HTMLResponse(content=REGISTER_UI_HTML)
 
 
 @app.get("/api/state")
@@ -682,13 +688,7 @@ def stop_server_camera() -> dict[str, bool]:
     return {"stopped": True}
 
 
-WEB_UI_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Face Recognition Attendance System</title>
-  <style>
+BASE_CSS = """
     :root {
       --bg: #0b1120;
       --panel: #111827;
@@ -720,8 +720,8 @@ WEB_UI_HTML = """<!DOCTYPE html>
       justify-content: space-between;
       align-items: center;
       gap: 12px;
-      margin-bottom: 20px;
-      padding-bottom: 16px;
+      margin-bottom: 14px;
+      padding-bottom: 14px;
       border-bottom: 1px solid var(--border);
     }
     h1 {
@@ -734,6 +734,32 @@ WEB_UI_HTML = """<!DOCTYPE html>
       color: var(--muted);
       font-size: 0.88rem;
       margin-top: 2px;
+    }
+    .nav-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 18px;
+    }
+    .nav-tab {
+      text-decoration: none;
+      padding: 8px 16px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+      font-size: 0.88rem;
+      font-weight: 600;
+      transition: background 0.15s, color 0.15s, border-color 0.15s;
+    }
+    .nav-tab:hover {
+      color: var(--text);
+      background: var(--panel-alt);
+    }
+    .nav-tab.active {
+      color: #fff;
+      background: #0284c7;
+      border-color: #0ea5e9;
     }
     .pills {
       display: flex;
@@ -797,6 +823,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 8px;
     }
     .toolbar {
       display: flex;
@@ -804,8 +831,9 @@ WEB_UI_HTML = """<!DOCTYPE html>
       gap: 8px;
       margin-bottom: 12px;
     }
-    button, .file-btn {
+    button, .file-btn, .btn-link {
       appearance: none;
+      text-decoration: none;
       border: 1px solid var(--border);
       background: var(--panel-alt);
       color: var(--text);
@@ -819,7 +847,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
       align-items: center;
       gap: 6px;
     }
-    button:hover, .file-btn:hover {
+    button:hover, .file-btn:hover, .btn-link:hover {
       background: #2b384c;
       border-color: #3f526d;
     }
@@ -873,7 +901,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
       text-align: center;
       color: var(--muted);
       padding: 24px;
-      max-width: 380px;
+      max-width: 400px;
     }
     .placeholder strong {
       display: block;
@@ -893,16 +921,12 @@ WEB_UI_HTML = """<!DOCTYPE html>
       align-items: center;
       gap: 10px;
     }
-    .enroll-box {
-      margin-top: 14px;
-      padding-top: 14px;
-      border-top: 1px solid var(--border);
-    }
     .enroll-row {
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
       align-items: center;
+      margin-bottom: 12px;
     }
     input[type="text"] {
       flex: 1;
@@ -1005,6 +1029,27 @@ WEB_UI_HTML = """<!DOCTYPE html>
     }
     tr:last-child td { border-bottom: none; }
     .empty-note { color: var(--muted); font-size: 0.85rem; }
+    .tips-list {
+      margin: 0;
+      padding-left: 18px;
+      color: var(--muted);
+      font-size: 0.88rem;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .tips-list strong { color: var(--text); }
+"""
+
+
+WEB_UI_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Face Recognition Attendance System</title>
+  <style>
+__BASE_CSS__
   </style>
 </head>
 <body>
@@ -1021,6 +1066,11 @@ WEB_UI_HTML = """<!DOCTYPE html>
         <span class="pill red" id="spoofPill">Spoofs Blocked: 0</span>
       </div>
     </header>
+
+    <nav class="nav-tabs">
+      <a class="nav-tab active" href="/">Live Attendance</a>
+      <a class="nav-tab" href="/register">+ Register Face</a>
+    </nav>
 
     <div class="layout">
       <section class="card">
@@ -1053,24 +1103,6 @@ WEB_UI_HTML = """<!DOCTYPE html>
         <div class="status-bar">
           <span id="statusText">Idle — waiting for camera or photo.</span>
           <span id="fpsText" style="color: var(--muted); font-size: 0.8rem;"></span>
-        </div>
-
-        <div class="enroll-box">
-          <h2>
-            <span>Enroll New Person</span>
-            <span style="font-size: 0.78rem; color: var(--muted); font-weight: 400;">Averages 15 live frames (or 1 uploaded photo)</span>
-          </h2>
-          <div class="enroll-row">
-            <input type="text" id="enrollName" placeholder="Enter person's name (e.g., Alice)" />
-            <button id="btnEnrollLive" class="btn-primary">Enroll from Camera (15 Frames)</button>
-            <label class="file-btn">
-              Enroll from Photo
-              <input type="file" id="enrollPhotoInput" accept="image/*" hidden />
-            </label>
-          </div>
-          <div class="progress-track" id="enrollProgressTrack">
-            <div class="progress-fill" id="enrollProgressFill"></div>
-          </div>
         </div>
       </section>
 
@@ -1126,7 +1158,7 @@ WEB_UI_HTML = """<!DOCTYPE html>
         <section class="card">
           <h2>
             <span>Enrolled Profiles</span>
-            <span class="empty-note" id="enrolledHint">Saved in embeddings.pkl</span>
+            <a href="/register" class="btn-link btn-primary" style="padding: 4px 10px; font-size: 0.78rem;">+ Register New Face</a>
           </h2>
           <div class="badge-list" id="enrolledList">
             <span class="empty-note">No faces enrolled yet.</span>
@@ -1172,14 +1204,9 @@ WEB_UI_HTML = """<!DOCTYPE html>
     const btnBrowserCam = document.getElementById("btnBrowserCam");
     const btnServerCam = document.getElementById("btnServerCam");
     const btnStopCam = document.getElementById("btnStopCam");
-    const btnEnrollLive = document.getElementById("btnEnrollLive");
     const photoInput = document.getElementById("photoInput");
-    const enrollPhotoInput = document.getElementById("enrollPhotoInput");
-    const enrollNameInput = document.getElementById("enrollName");
     const statusText = document.getElementById("statusText");
     const fpsText = document.getElementById("fpsText");
-    const enrollProgressTrack = document.getElementById("enrollProgressTrack");
-    const enrollProgressFill = document.getElementById("enrollProgressFill");
 
     const thresholdSlider = document.getElementById("thresholdSlider");
     const thresholdVal = document.getElementById("thresholdVal");
@@ -1194,7 +1221,6 @@ WEB_UI_HTML = """<!DOCTYPE html>
     let activeSource = "none"; // "none" | "browser" | "server" | "photo"
     let mediaStream = null;
     let loopRunning = false;
-    let enrollingTarget = null; // { name, target, reset }
     let serverPollTimer = null;
 
     function setStatus(msg) {
@@ -1365,8 +1391,6 @@ WEB_UI_HTML = """<!DOCTYPE html>
 
     async function stopAllCameras() {
       loopRunning = false;
-      enrollingTarget = null;
-      enrollProgressTrack.style.display = "none";
       if (serverPollTimer) {
         clearInterval(serverPollTimer);
         serverPollTimer = null;
@@ -1426,57 +1450,24 @@ WEB_UI_HTML = """<!DOCTYPE html>
         if (!blob || !loopRunning) break;
 
         try {
-          if (enrollingTarget) {
-            const fd = new FormData();
-            fd.append("name", enrollingTarget.name);
-            fd.append("target_frames", String(enrollingTarget.target));
-            fd.append("reset", enrollingTarget.reset ? "true" : "false");
-            fd.append("file", blob, "frame.jpg");
-            enrollingTarget.reset = false;
-
-            const res = await fetch("/api/enroll/frame", { method: "POST", body: fd });
-            const data = await res.json();
-            const pct = Math.round((data.captured / data.target) * 100);
-            enrollProgressTrack.style.display = "block";
-            enrollProgressFill.style.width = `${pct}%`;
-
-            if (data.status === "no_face") {
-              clearOverlay();
-              setStatus(`Enrolling ${data.name} (${data.captured}/${data.target}) — no face detected, look at camera.`);
-            } else if (data.status === "spoof_detected") {
-              drawDetections([], data.frame_width, data.frame_height, 3, data.bbox, `SPOOF BLOCKED (${data.spoof_type})`);
-              setStatus(`Proxy/spoof blocked during enrollment (${data.spoof_type}, live=${Number(data.liveness_score).toFixed(2)}) — use a real face!`);
-              await refreshState();
-            } else if (data.status === "capturing") {
-              drawDetections([], data.frame_width, data.frame_height, 3, data.bbox, `Enrolling ${data.name}: ${data.captured}/${data.target}`);
-              setStatus(`Enrolling ${data.name}: captured ${data.captured}/${data.target} frames...`);
-            } else if (data.status === "complete") {
-              drawDetections([], data.frame_width, data.frame_height, 3, data.bbox, `Enrolled ${data.name}!`);
-              enrollingTarget = null;
-              setTimeout(() => { enrollProgressTrack.style.display = "none"; }, 800);
-              setStatus(`Enrollment complete for ${data.name}! Returning to Attendance Mode.`);
-              await refreshState();
-            }
+          const fd = new FormData();
+          fd.append("file", blob, "frame.jpg");
+          const res = await fetch("/api/attendance/frame", { method: "POST", body: fd });
+          const data = await res.json();
+          drawDetections(data.detections, data.frame_width, data.frame_height, data.consecutive_required);
+          const spoofCount = (data.detections || []).filter((d) => d.spoof).length;
+          if (data.status === "empty_db") {
+            setStatus(spoofCount > 0 ? "SPOOF / PROXY blocked! Also no faces registered yet." : "No faces registered yet — click '+ Register Face' above.");
+          } else if (spoofCount > 0) {
+            setStatus(`PROXY BLOCKED (${spoofCount} spoof face detected) — attendance NOT marked!`);
+            document.getElementById("spoofPill").textContent = `Spoofs Blocked: ${data.spoof_blocked_count || 0}`;
+            renderSpoofTable(data.recent_spoofs || []);
+          } else if (data.newly_marked && data.newly_marked.length > 0) {
+            setStatus(`Marked attendance: ${data.newly_marked.join(", ")}`);
+            renderAttendanceTable(data.attendance_rows);
+            await refreshState();
           } else {
-            const fd = new FormData();
-            fd.append("file", blob, "frame.jpg");
-            const res = await fetch("/api/attendance/frame", { method: "POST", body: fd });
-            const data = await res.json();
-            drawDetections(data.detections, data.frame_width, data.frame_height, data.consecutive_required);
-            const spoofCount = (data.detections || []).filter((d) => d.spoof).length;
-            if (data.status === "empty_db") {
-              setStatus(spoofCount > 0 ? "SPOOF / PROXY blocked! Also no faces enrolled yet." : "No faces enrolled yet — enter a name below and click Enroll.");
-            } else if (spoofCount > 0) {
-              setStatus(`PROXY BLOCKED (${spoofCount} spoof face detected) — attendance NOT marked!`);
-              document.getElementById("spoofPill").textContent = `Spoofs Blocked: ${data.spoof_blocked_count || 0}`;
-              renderSpoofTable(data.recent_spoofs || []);
-            } else if (data.newly_marked && data.newly_marked.length > 0) {
-              setStatus(`Marked attendance: ${data.newly_marked.join(", ")}`);
-              renderAttendanceTable(data.attendance_rows);
-              await refreshState();
-            } else {
-              setStatus(`Attendance active — detected ${data.detections.length} face(s).`);
-            }
+            setStatus(`Attendance active — detected ${data.detections.length} face(s).`);
           }
           const dt = Math.max(1, Math.round(performance.now() - t0));
           fpsText.textContent = `${(1000 / dt).toFixed(1)} FPS (${dt} ms)`;
@@ -1516,30 +1507,6 @@ WEB_UI_HTML = """<!DOCTYPE html>
       setStatus(`Camera source updated.`);
     };
 
-    btnEnrollLive.onclick = async () => {
-      const name = enrollNameInput.value.trim();
-      if (!name) {
-        setStatus("Please enter a person's name before enrolling.");
-        enrollNameInput.focus();
-        return;
-      }
-      if (activeSource === "browser") {
-        enrollingTarget = { name, target: 15, reset: true };
-        enrollProgressFill.style.width = "0%";
-        enrollProgressTrack.style.display = "block";
-        setStatus(`Starting 15-frame enrollment for '${name}'...`);
-      } else if (activeSource === "server") {
-        await startServerCamera("enroll", name);
-      } else {
-        await startBrowserCamera();
-        if (activeSource === "browser") {
-          enrollingTarget = { name, target: 15, reset: true };
-          enrollProgressFill.style.width = "0%";
-          enrollProgressTrack.style.display = "block";
-        }
-      }
-    };
-
     photoInput.onchange = async (e) => {
       const file = e.target.files[0];
       if (!file) return;
@@ -1566,41 +1533,6 @@ WEB_UI_HTML = """<!DOCTYPE html>
       );
       await refreshState();
       photoInput.value = "";
-    };
-
-    enrollPhotoInput.onchange = async (e) => {
-      const file = e.target.files[0];
-      const name = enrollNameInput.value.trim();
-      if (!file) return;
-      if (!name) {
-        setStatus("Enter a person's name first before choosing an enrollment photo.");
-        enrollPhotoInput.value = "";
-        enrollNameInput.focus();
-        return;
-      }
-      await stopAllCameras();
-      activeSource = "photo";
-      photoPreviewEl.src = URL.createObjectURL(file);
-      showStage("photo");
-
-      const fd = new FormData();
-      fd.append("name", name);
-      fd.append("target_frames", "1");
-      fd.append("reset", "true");
-      fd.append("check_liveness", "false");
-      fd.append("file", file);
-      const res = await fetch("/api/enroll/frame", { method: "POST", body: fd });
-      const data = await res.json();
-      if (data.status === "complete") {
-        const showBox = () => drawDetections([], data.frame_width, data.frame_height, 3, data.bbox, `Enrolled ${data.name}`);
-        photoPreviewEl.onload = showBox;
-        if (photoPreviewEl.complete) showBox();
-        setStatus(`Enrolled '${data.name}' from uploaded photo!`);
-        await refreshState();
-      } else {
-        setStatus(`No face detected in uploaded photo for '${name}'.`);
-      }
-      enrollPhotoInput.value = "";
     };
 
     async function pushSettings(includeSource = false) {
@@ -1656,7 +1588,420 @@ WEB_UI_HTML = """<!DOCTYPE html>
   </script>
 </body>
 </html>
-"""
+""".replace("__BASE_CSS__", BASE_CSS)
+
+
+REGISTER_UI_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Register Face — Face Recognition Attendance</title>
+  <style>
+__BASE_CSS__
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Face Registration</h1>
+        <div class="subtitle">Enroll new people via Live Camera (15 frames with Anti-Spoof) or Photo Upload</div>
+      </div>
+      <div class="pills">
+        <span class="pill accent">Model: buffalo_sc + Anti-Spoof</span>
+        <span class="pill" id="enrolledPill">Registered: 0</span>
+        <span class="pill red" id="spoofPill">Spoofs Blocked: 0</span>
+      </div>
+    </header>
+
+    <nav class="nav-tabs">
+      <a class="nav-tab" href="/">Live Attendance</a>
+      <a class="nav-tab active" href="/register">+ Register Face</a>
+    </nav>
+
+    <div class="layout">
+      <section class="card">
+        <h2>
+          <span>Register New Person</span>
+          <span class="empty-note">Saved to embeddings.pkl</span>
+        </h2>
+
+        <div class="enroll-row">
+          <input type="text" id="enrollName" placeholder="Enter person's full name (e.g., Alice)" />
+        </div>
+
+        <div class="toolbar">
+          <button id="btnEnrollBrowser" class="btn-green">Register via Browser Camera (15 Frames)</button>
+          <button id="btnEnrollServer" class="btn-primary">Register via Python / CCTV (15 Frames)</button>
+          <label class="file-btn">
+            Register from Photo
+            <input type="file" id="enrollPhotoInput" accept="image/*" hidden />
+          </label>
+          <button id="btnStopCam" class="btn-danger" disabled>Stop / Cancel</button>
+        </div>
+
+        <div class="source-row">
+          <input type="text" id="cameraSourceInput" placeholder="Python/CCTV source: 0 or rtsp://user:pass@192.168.1.50:554/Streaming/Channels/101" value="0" />
+          <button id="btnApplySource" type="button">Set Source</button>
+        </div>
+
+        <div class="stage-wrap">
+          <div class="placeholder" id="stagePlaceholder">
+            <strong>Ready to Register</strong>
+            Enter a name above, then click <b>Register via Browser Camera</b>, <b>Register via Python / CCTV</b>, or choose <b>Register from Photo</b>.
+          </div>
+          <video id="webcamVideo" autoplay playsinline muted></video>
+          <img id="serverImg" alt="Server Registration Feed" />
+          <img id="photoPreview" alt="Uploaded Registration Photo" />
+          <canvas id="overlayCanvas"></canvas>
+        </div>
+
+        <div class="progress-track" id="enrollProgressTrack">
+          <div class="progress-fill" id="enrollProgressFill"></div>
+        </div>
+
+        <div class="status-bar">
+          <span id="statusText">Enter a name and choose a registration method.</span>
+          <span id="fpsText" style="color: var(--muted); font-size: 0.8rem;"></span>
+        </div>
+      </section>
+
+      <aside class="side-stack">
+        <section class="card">
+          <h2>Registration Guidelines</h2>
+          <ul class="tips-list">
+            <li><strong>Live Camera (15 Frames):</strong> Averages 15 live frames for stronger accuracy across angles and lighting.</li>
+            <li><strong>Anti-Spoof Protection:</strong> Mobile-phone screens and printed photos are automatically blocked during live camera registration.</li>
+            <li><strong>Photo Upload:</strong> Use a clear, front-facing photo (e.g. employee/student ID headshot).</li>
+            <li><strong>Update Existing Person:</strong> Click any registered name below to pre-fill and re-register their face.</li>
+          </ul>
+        </section>
+
+        <section class="card">
+          <h2>
+            <span>Registered Profiles</span>
+            <a href="/" class="btn-link" style="padding: 4px 10px; font-size: 0.78rem;">Go to Attendance &rarr;</a>
+          </h2>
+          <div class="badge-list" id="enrolledList">
+            <span class="empty-note">No faces registered yet.</span>
+          </div>
+        </section>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+    const videoEl = document.getElementById("webcamVideo");
+    const serverImgEl = document.getElementById("serverImg");
+    const photoPreviewEl = document.getElementById("photoPreview");
+    const overlayCanvas = document.getElementById("overlayCanvas");
+    const overlayCtx = overlayCanvas.getContext("2d");
+    const placeholderEl = document.getElementById("stagePlaceholder");
+    const offscreenCanvas = document.createElement("canvas");
+    const offscreenCtx = offscreenCanvas.getContext("2d");
+
+    const enrollNameInput = document.getElementById("enrollName");
+    const btnEnrollBrowser = document.getElementById("btnEnrollBrowser");
+    const btnEnrollServer = document.getElementById("btnEnrollServer");
+    const enrollPhotoInput = document.getElementById("enrollPhotoInput");
+    const btnStopCam = document.getElementById("btnStopCam");
+    const cameraSourceInput = document.getElementById("cameraSourceInput");
+    const btnApplySource = document.getElementById("btnApplySource");
+    const enrollProgressTrack = document.getElementById("enrollProgressTrack");
+    const enrollProgressFill = document.getElementById("enrollProgressFill");
+    const statusText = document.getElementById("statusText");
+    const fpsText = document.getElementById("fpsText");
+
+    let activeSource = "none";
+    let mediaStream = null;
+    let loopRunning = false;
+    let serverPollTimer = null;
+    let settingsSnapshot = {
+      threshold: 0.40,
+      consecutive_required: 3,
+      liveness_enabled: true,
+      liveness_threshold: 0.55,
+    };
+
+    function setStatus(msg) {
+      statusText.textContent = msg;
+    }
+
+    function clearOverlay() {
+      overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+    }
+
+    function showStage(kind) {
+      placeholderEl.style.display = kind === "none" ? "block" : "none";
+      videoEl.style.display = kind === "browser" ? "block" : "none";
+      serverImgEl.style.display = kind === "server" ? "block" : "none";
+      photoPreviewEl.style.display = kind === "photo" ? "block" : "none";
+      btnStopCam.disabled = kind === "none" || kind === "photo";
+    }
+
+    function drawBox(x, y, w, h, label, color) {
+      overlayCtx.strokeStyle = color;
+      overlayCtx.lineWidth = 3;
+      overlayCtx.strokeRect(x, y, w, h);
+      overlayCtx.font = "600 13px system-ui, sans-serif";
+      const textW = overlayCtx.measureText(label).width;
+      const padX = 6;
+      const boxH = 22;
+      const labelY = y > 26 ? y - boxH : y + 4;
+      overlayCtx.fillStyle = "rgba(11, 17, 32, 0.85)";
+      overlayCtx.fillRect(x, labelY, textW + padX * 2, boxH);
+      overlayCtx.fillStyle = color;
+      overlayCtx.fillText(label, x + padX, labelY + 15);
+    }
+
+    function drawEnrollBox(bbox, srcW, srcH, label, color = "#22c55e") {
+      const rect = overlayCanvas.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0 || !bbox) return;
+      overlayCanvas.width = rect.width;
+      overlayCanvas.height = rect.height;
+      clearOverlay();
+      const scale = Math.min(rect.width / srcW, rect.height / srcH);
+      const offsetX = (rect.width - srcW * scale) / 2;
+      const offsetY = (rect.height - srcH * scale) / 2;
+      const [x1, y1, x2, y2] = bbox;
+      drawBox(offsetX + x1 * scale, offsetY + y1 * scale, (x2 - x1) * scale, (y2 - y1) * scale, label, color);
+    }
+
+    function renderState(data) {
+      settingsSnapshot = {
+        threshold: data.threshold,
+        consecutive_required: data.consecutive_required,
+        liveness_enabled: data.liveness_enabled,
+        liveness_threshold: data.liveness_threshold,
+      };
+      document.getElementById("enrolledPill").textContent = `Registered: ${data.enrolled.length}`;
+      document.getElementById("spoofPill").textContent = `Spoofs Blocked: ${data.spoof_blocked_count || 0}`;
+      if (data.camera_source !== undefined && document.activeElement !== cameraSourceInput) {
+        cameraSourceInput.value = String(data.camera_source);
+      }
+
+      const listEl = document.getElementById("enrolledList");
+      listEl.innerHTML = "";
+      if (data.enrolled.length === 0) {
+        listEl.innerHTML = '<span class="empty-note">No faces registered yet.</span>';
+        return;
+      }
+      data.enrolled.forEach((name) => {
+        const badge = document.createElement("span");
+        badge.className = "profile-badge";
+        const label = document.createElement("span");
+        label.textContent = name;
+        label.style.cursor = "pointer";
+        label.title = `Click to update ${name}`;
+        label.onclick = () => {
+          enrollNameInput.value = name;
+          enrollNameInput.focus();
+        };
+        const delBtn = document.createElement("button");
+        delBtn.textContent = "×";
+        delBtn.title = `Remove ${name}`;
+        delBtn.onclick = async () => {
+          const res = await fetch(`/api/enrolled/${encodeURIComponent(name)}`, { method: "DELETE" });
+          if (res.ok) renderState(await res.json());
+        };
+        badge.appendChild(label);
+        badge.appendChild(delBtn);
+        listEl.appendChild(badge);
+      });
+    }
+
+    async function refreshState() {
+      const res = await fetch("/api/state");
+      if (res.ok) renderState(await res.json());
+    }
+
+    async function stopRegistration(cancelled = false) {
+      loopRunning = false;
+      enrollProgressTrack.style.display = "none";
+      if (serverPollTimer) {
+        clearInterval(serverPollTimer);
+        serverPollTimer = null;
+      }
+      if (mediaStream) {
+        mediaStream.getTracks().forEach((t) => t.stop());
+        mediaStream = null;
+      }
+      if (activeSource === "server") {
+        serverImgEl.src = "";
+        await fetch("/api/server_camera/stop", { method: "POST" });
+      }
+      if (cancelled) {
+        await fetch("/api/enroll/cancel", { method: "POST" });
+      }
+      activeSource = "none";
+      fpsText.textContent = "";
+      clearOverlay();
+      showStage("none");
+    }
+
+    btnStopCam.onclick = async () => {
+      await stopRegistration(true);
+      setStatus("Registration cancelled.");
+    };
+
+    btnApplySource.onclick = async () => {
+      const rawSrc = cameraSourceInput.value.trim();
+      if (!rawSrc || rawSrc.includes("***")) return;
+      const res = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...settingsSnapshot, camera_source: rawSrc }),
+      });
+      if (res.ok) {
+        renderState(await res.json());
+        setStatus("Camera source updated.");
+      }
+    };
+
+    btnEnrollBrowser.onclick = async () => {
+      const name = enrollNameInput.value.trim();
+      if (!name) {
+        setStatus("Please enter a person's name first.");
+        enrollNameInput.focus();
+        return;
+      }
+      await stopRegistration(true);
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setStatus("Browser camera unavailable — try 'Register via Python / CCTV' or 'Register from Photo'.");
+        return;
+      }
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false,
+        });
+        videoEl.srcObject = mediaStream;
+        await videoEl.play();
+        activeSource = "browser";
+        showStage("browser");
+        enrollProgressFill.style.width = "0%";
+        enrollProgressTrack.style.display = "block";
+        loopRunning = true;
+        setStatus(`Capturing 15 live frames for '${name}'...`);
+
+        let isFirst = true;
+        const target = 15;
+        while (loopRunning && activeSource === "browser") {
+          if (videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
+            await new Promise((r) => setTimeout(r, 50));
+            continue;
+          }
+          const t0 = performance.now();
+          offscreenCanvas.width = videoEl.videoWidth;
+          offscreenCanvas.height = videoEl.videoHeight;
+          offscreenCtx.drawImage(videoEl, 0, 0);
+          const blob = await new Promise((resolve) => offscreenCanvas.toBlob(resolve, "image/jpeg", 0.85));
+          if (!blob || !loopRunning) break;
+
+          const fd = new FormData();
+          fd.append("name", name);
+          fd.append("target_frames", String(target));
+          fd.append("reset", isFirst ? "true" : "false");
+          fd.append("check_liveness", "true");
+          fd.append("file", blob, "frame.jpg");
+          isFirst = false;
+
+          const res = await fetch("/api/enroll/frame", { method: "POST", body: fd });
+          const data = await res.json();
+          const pct = Math.round((data.captured / data.target) * 100);
+          enrollProgressFill.style.width = `${pct}%`;
+
+          if (data.status === "no_face") {
+            clearOverlay();
+            setStatus(`Registering ${data.name} (${data.captured}/${data.target}) — look straight at camera.`);
+          } else if (data.status === "spoof_detected") {
+            drawEnrollBox(data.bbox, data.frame_width, data.frame_height, `SPOOF BLOCKED (${data.spoof_type})`, "#ef4444");
+            setStatus(`Proxy/spoof blocked (${data.spoof_type}, live=${Number(data.liveness_score).toFixed(2)}) — use a real live face!`);
+            await refreshState();
+          } else if (data.status === "capturing") {
+            drawEnrollBox(data.bbox, data.frame_width, data.frame_height, `Registering ${data.name}: ${data.captured}/${data.target}`, "#22c55e");
+            setStatus(`Registering ${data.name}: captured ${data.captured}/${data.target} live frames...`);
+          } else if (data.status === "complete") {
+            drawEnrollBox(data.bbox, data.frame_width, data.frame_height, `Registered ${data.name}!`, "#22c55e");
+            setStatus(`Registration complete for '${data.name}'!`);
+            await refreshState();
+            setTimeout(() => stopRegistration(false), 900);
+            break;
+          }
+          const dt = Math.max(1, Math.round(performance.now() - t0));
+          fpsText.textContent = `${(1000 / dt).toFixed(1)} FPS (${dt} ms)`;
+        }
+      } catch (err) {
+        setStatus(`Could not open browser camera (${err.message}).`);
+      }
+    };
+
+    btnEnrollServer.onclick = async () => {
+      const name = enrollNameInput.value.trim();
+      if (!name) {
+        setStatus("Please enter a person's name first.");
+        enrollNameInput.focus();
+        return;
+      }
+      await stopRegistration(true);
+      activeSource = "server";
+      showStage("server");
+      const srcVal = cameraSourceInput.value.trim();
+      const qs = new URLSearchParams({
+        mode: "enroll",
+        name,
+        target_frames: "15",
+        t: String(Date.now()),
+      });
+      if (srcVal && !srcVal.includes("***")) {
+        qs.set("source", srcVal);
+      }
+      serverImgEl.src = `/api/server_camera/stream?${qs.toString()}`;
+      setStatus(`Python/CCTV camera registering '${name}' (15 live frames, anti-spoof active)...`);
+      serverPollTimer = setInterval(refreshState, 1200);
+    };
+
+    enrollPhotoInput.onchange = async (e) => {
+      const file = e.target.files[0];
+      const name = enrollNameInput.value.trim();
+      if (!file) return;
+      if (!name) {
+        setStatus("Enter a person's name first before choosing a photo.");
+        enrollPhotoInput.value = "";
+        enrollNameInput.focus();
+        return;
+      }
+      await stopRegistration(true);
+      activeSource = "photo";
+      photoPreviewEl.src = URL.createObjectURL(file);
+      showStage("photo");
+
+      const fd = new FormData();
+      fd.append("name", name);
+      fd.append("target_frames", "1");
+      fd.append("reset", "true");
+      fd.append("check_liveness", "false");
+      fd.append("file", file);
+      const res = await fetch("/api/enroll/frame", { method: "POST", body: fd });
+      const data = await res.json();
+      if (data.status === "complete") {
+        const showBox = () => drawEnrollBox(data.bbox, data.frame_width, data.frame_height, `Registered ${data.name}`);
+        photoPreviewEl.onload = showBox;
+        if (photoPreviewEl.complete) showBox();
+        setStatus(`Registered '${data.name}' from uploaded photo!`);
+        await refreshState();
+      } else {
+        setStatus(`No face detected in uploaded photo for '${name}'.`);
+      }
+      enrollPhotoInput.value = "";
+    };
+
+    refreshState();
+  </script>
+</body>
+</html>
+""".replace("__BASE_CSS__", BASE_CSS)
 
 
 if __name__ == "__main__":

@@ -612,6 +612,26 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
             self.assertGreaterEqual(temp_state.spoof_blocked_count, 1)
             self.assertFalse(os.path.exists(temp_state.attendance_path))
 
+    def test_register_page_and_navigation_routes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_state = web_app.AttendanceWebState(
+                embeddings_path=os.path.join(tmp, "embeddings.pkl"),
+                attendance_path=os.path.join(tmp, "attendance.csv"),
+            )
+            with patch.object(web_app, "state", temp_state):
+                client = TestClient(web_app.app)
+
+                res_home = client.get("/")
+                self.assertEqual(res_home.status_code, 200)
+                self.assertIn('href="/register"', res_home.text)
+
+                res_reg = client.get("/register")
+                self.assertEqual(res_reg.status_code, 200)
+                self.assertIn("Face Registration", res_reg.text)
+                self.assertIn('id="enrollName"', res_reg.text)
+                self.assertIn("/api/enroll/frame", res_reg.text)
+                self.assertIn('href="/"', res_reg.text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
