@@ -36,16 +36,12 @@ import attendance_system as core
 class SettingsPayload(BaseModel):
     """Runtime threshold, anti-flicker, liveness, and camera settings."""
 
-    threshold: float = Field(
-        default=core.SIMILARITY_THRESHOLD, ge=0.10, le=0.90
-    )
+    threshold: float = Field(default=core.SIMILARITY_THRESHOLD, ge=0.10, le=0.90)
     consecutive_required: int = Field(
         default=core.CONSECUTIVE_FRAMES_REQUIRED, ge=1, le=10
     )
     liveness_enabled: bool = Field(default=core.LIVENESS_ENABLED)
-    liveness_threshold: float = Field(
-        default=core.LIVENESS_THRESHOLD, ge=0.10, le=0.95
-    )
+    liveness_threshold: float = Field(default=core.LIVENESS_THRESHOLD, ge=0.10, le=0.95)
     det_size: int = Field(default=480, ge=320, le=1280)
     camera_source: str | None = Field(default=None)
 
@@ -71,11 +67,7 @@ class AttendanceWebState:
         else:
             self.settings_path = None
 
-        saved = (
-            core.load_settings(self.settings_path)
-            if self.settings_path
-            else {}
-        )
+        saved = core.load_settings(self.settings_path) if self.settings_path else {}
         self.threshold = float(saved.get("threshold", core.SIMILARITY_THRESHOLD))
         self.consecutive_required = int(
             saved.get("consecutive_required", core.CONSECUTIVE_FRAMES_REQUIRED)
@@ -90,9 +82,7 @@ class AttendanceWebState:
         if core.CAMERA_SOURCE_ENV:
             self.camera_source: int | str = core.CAMERA_SOURCE
         elif "camera_source" in saved:
-            self.camera_source = core.parse_camera_source(
-                str(saved["camera_source"])
-            )
+            self.camera_source = core.parse_camera_source(str(saved["camera_source"]))
         else:
             self.camera_source = core.CAMERA_SOURCE
 
@@ -305,9 +295,7 @@ def download_csv() -> PlainTextResponse:
     return PlainTextResponse(
         content=content,
         media_type="text/csv",
-        headers={
-            "Content-Disposition": 'attachment; filename="attendance.csv"'
-        },
+        headers={"Content-Disposition": 'attachment; filename="attendance.csv"'},
     )
 
 
@@ -583,9 +571,7 @@ def _server_mjpeg_generator(
         ok, buf = cv2.imencode(".jpg", err_img)
         if ok:
             yield (
-                b"--frame\r\nContent-Type: image/jpeg\r\n\r\n"
-                + buf.tobytes()
-                + b"\r\n"
+                b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + buf.tobytes() + b"\r\n"
             )
         return
 
@@ -605,7 +591,12 @@ def _server_mjpeg_generator(
     first_attendance_done = False
 
     def _run_attendance_pass(work_frame: np.ndarray) -> None:
-        nonlocal latest_detections, latest_det_ts, latest_enrolled_count, latest_marked_count, latest_req_streak
+        nonlocal \
+            latest_detections, \
+            latest_det_ts, \
+            latest_enrolled_count, \
+            latest_marked_count, \
+            latest_req_streak
         try:
             with state.lock:
                 db = core.load_embeddings(state.embeddings_path)
@@ -708,9 +699,7 @@ def _server_mjpeg_generator(
                     )
                 else:
                     largest = max(faces, key=core._bbox_area)
-                    x1, y1, x2, y2 = core._clamp_bbox(
-                        largest.bbox, frame.shape
-                    )
+                    x1, y1, x2, y2 = core._clamp_bbox(largest.bbox, frame.shape)
                     is_real = True
                     live_score = 1.0
                     spoof_type = "Disabled"
@@ -737,9 +726,7 @@ def _server_mjpeg_generator(
                                     }
                                 ]
                             )
-                        cv2.rectangle(
-                            frame, (x1, y1), (x2, y2), (0, 0, 255), 2
-                        )
+                        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
                         core._draw_label(
                             frame,
                             f"SPOOF BLOCKED ({spoof_type} {live_score:.2f})",
@@ -751,9 +738,7 @@ def _server_mjpeg_generator(
                         emb = core._extract_embedding(largest)
                         if emb is not None:
                             captured_embs.append(emb)
-                            cv2.rectangle(
-                                frame, (x1, y1), (x2, y2), (0, 255, 0), 2
-                            )
+                            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
                         core._draw_label(
                             frame,
                             f"Enrolling {clean_name}: "
