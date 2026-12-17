@@ -31,10 +31,13 @@ from __future__ import annotations
 import argparse
 import contextlib
 import csv
+import hashlib
 import json
 import os
 import pickle
 import re
+import socket
+import ssl
 import sys
 import threading
 import time
@@ -72,12 +75,12 @@ ENROLL_FRAME_COUNT = 15
 # loss on a unit hypersphere, so cosine similarity is the standard metric.
 # For buffalo_sc, ~0.40 balances false accepts vs. false rejects on webcams:
 # raise toward 0.50 for stricter matching, or lower toward 0.35 in dim light.
-SIMILARITY_THRESHOLD = 0.40
+SIMILARITY_THRESHOLD = 0.36
 
 # Anti-flicker guard: a recognized LIVE identity must appear in this many
 # consecutive frames before attendance is marked in attendance.csv.
 # This filters out single-frame motion blur or brief false-positive spikes.
-CONSECUTIVE_FRAMES_REQUIRED = 3
+CONSECUTIVE_FRAMES_REQUIRED = 2
 
 # Anti-spoofing (liveness) settings to block mobile phone / photo proxy attacks.
 LIVENESS_ENABLED = True
@@ -117,15 +120,15 @@ def parse_camera_source(source: str | int | None = None) -> int | str:
     if raw.isdigit():
         return int(raw)
 
-    # Auto-encode raw '@' inside passwords (e.g. rtsp://admin:bec@2020@192.168.1.70:554/...)
+    # Auto-encode raw '@' and '#' inside userinfo (e.g. bec@2020 or Pass#123)
     if "://" in raw:
         scheme, rest = raw.split("://", 1)
         slash_idx = rest.find("/")
         authority = rest if slash_idx == -1 else rest[:slash_idx]
         tail = "" if slash_idx == -1 else rest[slash_idx:]
-        if authority.count("@") >= 2:
+        if "@" in authority:
             userinfo, hostport = authority.rsplit("@", 1)
-            userinfo = userinfo.replace("@", "%40")
+            userinfo = userinfo.replace("@", "%40").replace("#", "%23")
             raw = f"{scheme}://{userinfo}@{hostport}{tail}"
     return raw
 
@@ -213,8 +216,26 @@ def _hikvision_snapshot_url(rtsp_url: str) -> str | None:
     )
 
 
+def _onvif_snapshot_urls(rtsp_url: str) -> list[str]:
+    """Derive ONVIF HTTP JPEG snapshot URLs from a camera RTSP URL."""
+    parts = urllib.parse.urlsplit(rtsp_url)
+    host = parts.hostname or ""
+    if not host:
+        return []
+    if ":" in host:
+        host = f"[{host}]"
+    auth = ""
+    if parts.username is not None:
+        pwd = f":{parts.password}" if parts.password is not None else ""
+        auth = f"{parts.username}{pwd}@"
+    return [
+        urllib.parse.urlunsplit(("http", f"{auth}{host}", "/onvif-http/snapshot", "Profile_2", "")),
+        urllib.parse.urlunsplit(("http", f"{auth}{host}", "/onvif-http/snapshot", "Profile_1", "")),
+    ]
+
+
 class HttpSnapshotCapture:
-    """OpenCV-compatible capture polling an HTTP/ISAPI JPEG snapshot endpoint."""
+    """OpenCV-compatible capture polling an HTTP/ISAPI/ONVIF JPEG snapshot endpoint."""
 
     def __init__(self, url: str, timeout: float = 4.0) -> None:
         parts = urllib.parse.urlsplit(url)
@@ -229,12 +250,24 @@ class HttpSnapshotCapture:
         self._timeout = timeout
         self._opened = False
 
-        handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
+        ssl_ctx = ssl.create_default_context()
+        ssl_ctx.check_hostname = False
+        ssl_ctx.verify_mode = ssl.CERT_NONE
+
+        handlers: list[urllib.request.BaseHandler] = [
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ssl_ctx),
+        ]
         if parts.username is not None:
             user = urllib.parse.unquote(parts.username)
             pwd = urllib.parse.unquote(parts.password or "")
             mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
             mgr.add_password(None, clean_url, user, pwd)
+            # Also register HTTPS base in case camera redirects HTTP -> HTTPS.
+            https_url = urllib.parse.urlunsplit(
+                ("https", f"{host}{port}", parts.path, parts.query, parts.fragment)
+            )
+            mgr.add_password(None, https_url, user, pwd)
             handlers.append(urllib.request.HTTPDigestAuthHandler(mgr))
             handlers.append(urllib.request.HTTPBasicAuthHandler(mgr))
         self._opener = urllib.request.build_opener(*handlers)
@@ -271,6 +304,231 @@ class HttpSnapshotCapture:
     def release(self) -> None:
         self._opened = False
         self._first_frame = None
+
+
+def _build_rtsp_digest_header(
+    user: str,
+    password: str,
+    method: str,
+    uri: str,
+    realm: str,
+    nonce: str,
+    qop: str = "",
+) -> str:
+    """Compute an RFC 2617 / 7616 MD5 Digest Authorization header for RTSP."""
+    ha1 = hashlib.md5(f"{user}:{realm}:{password}".encode()).hexdigest()
+    ha2 = hashlib.md5(f"{method}:{uri}".encode()).hexdigest()
+    if qop:
+        nc = "00000001"
+        cnonce = "12345678"
+        resp = hashlib.md5(
+            f"{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}".encode()
+        ).hexdigest()
+        return (
+            f'Digest username="{user}", realm="{realm}", nonce="{nonce}", '
+            f'uri="{uri}", response="{resp}", qop={qop}, nc={nc}, cnonce="{cnonce}"'
+        )
+    resp = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode()).hexdigest()
+    return (
+        f'Digest username="{user}", realm="{realm}", nonce="{nonce}", '
+        f'uri="{uri}", response="{resp}"'
+    )
+
+
+def _recv_rtsp_message(sock: socket.socket) -> tuple[bytes | None, bytes]:
+    """Read one complete RTSP header+body message and return ``(msg, extra)``."""
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            return None, b""
+        buf += chunk
+    head, rest = buf.split(b"\r\n\r\n", 1)
+    match = re.search(rb"(?i)Content-Length:\s*(\d+)", head)
+    content_len = int(match.group(1)) if match else 0
+    while len(rest) < content_len:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        rest += chunk
+    return head + b"\r\n\r\n" + rest[:content_len], rest[content_len:]
+
+
+class RtspDigestRelayCapture:
+    """Localhost RTSP-over-TCP Digest relay for passwords containing ``#`` or ``%``.
+
+    OpenCV's bundled FFmpeg fails on raw ``#`` in RTSP userinfo and does not
+    URL-decode ``%23`` when computing Digest auth. This lightweight relay handles
+    RTSP Digest authentication with the decoded password on ``127.0.0.1`` and
+    pipes the full-FPS H.264 RTP-over-TCP stream directly to ``cv2.VideoCapture``.
+    """
+
+    def __init__(self, rtsp_url: str, timeout: float = 5.0) -> None:
+        parts = urllib.parse.urlsplit(rtsp_url)
+        self._host = parts.hostname or ""
+        self._port = int(parts.port or 554)
+        self._user = urllib.parse.unquote(parts.username or "")
+        self._password = urllib.parse.unquote(parts.password or "")
+        self._timeout = timeout
+        self._stop = threading.Event()
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(1)
+        self._srv.settimeout(timeout)
+        self._local_port = int(self._srv.getsockname()[1])
+        self._thread = threading.Thread(
+            target=self._serve_once,
+            name="RtspDigestRelay",
+            daemon=True,
+        )
+        self._thread.start()
+
+        path_query = parts.path or "/"
+        if parts.query:
+            path_query = f"{path_query}?{parts.query}"
+        local_url = f"rtsp://127.0.0.1:{self._local_port}{path_query}"
+        self._cap = cv2.VideoCapture(local_url, cv2.CAP_FFMPEG)
+        with contextlib.suppress(cv2.error, AttributeError):
+            self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+    def _serve_once(self) -> None:
+        cli: socket.socket | None = None
+        up: socket.socket | None = None
+        local_addr = f"127.0.0.1:{self._local_port}".encode("ascii")
+        remote_addr = f"{self._host}:{self._port}".encode("ascii")
+        realm = ""
+        nonce = ""
+        qop = ""
+        try:
+            cli, _ = self._srv.accept()
+            cli.settimeout(self._timeout)
+            up = socket.create_connection((self._host, self._port), timeout=self._timeout)
+            while not self._stop.is_set():
+                msg, _ = _recv_rtsp_message(cli)
+                if msg is None:
+                    break
+                text = msg.decode("latin1")
+                first, *rest_lines = text.split("\r\n")
+                parts = first.split(" ")
+                if len(parts) < 2:
+                    break
+                method = parts[0]
+                uri = parts[1].replace(
+                    f"127.0.0.1:{self._local_port}", f"{self._host}:{self._port}"
+                )
+                parts[1] = uri
+                headers = [
+                    line
+                    for line in rest_lines
+                    if line != "" and not line.lower().startswith("authorization:")
+                ]
+
+                def _send_upstream(
+                    req_parts: list[str] = parts,
+                    req_headers: list[str] = headers,
+                    req_method: str = method,
+                    req_uri: str = uri,
+                    auth_realm: str = realm,
+                    auth_nonce: str = nonce,
+                    auth_qop: str = qop,
+                ) -> tuple[bytes | None, bytes]:
+                    nonlocal up
+                    out = [" ".join(req_parts)] + req_headers
+                    if auth_realm:
+                        out.append(
+                            "Authorization: "
+                            + _build_rtsp_digest_header(
+                                self._user,
+                                self._password,
+                                req_method,
+                                req_uri,
+                                auth_realm,
+                                auth_nonce,
+                                auth_qop,
+                            )
+                        )
+                    payload = ("\r\n".join(out) + "\r\n\r\n").encode("latin1")
+                    try:
+                        assert up is not None
+                        up.sendall(payload)
+                        return _recv_rtsp_message(up)
+                    except (ConnectionResetError, BrokenPipeError, OSError):
+                        if up is not None:
+                            with contextlib.suppress(OSError):
+                                up.close()
+                        up = socket.create_connection(
+                            (self._host, self._port), timeout=self._timeout
+                        )
+                        up.sendall(payload)
+                        return _recv_rtsp_message(up)
+
+                resp, up_extra = _send_upstream()
+                if resp and resp.startswith(b"RTSP/1.0 401"):
+                    rtxt = resp.decode("latin1")
+                    rm = re.search(r'realm="([^"]+)"', rtxt)
+                    nm = re.search(r'nonce="([^"]+)"', rtxt)
+                    qm = re.search(r'qop="([^"]+)"', rtxt)
+                    if rm and nm:
+                        realm, nonce = rm.group(1), nm.group(1)
+                        qop = qm.group(1).split(",")[0].strip() if qm else ""
+                        resp, up_extra = _send_upstream(
+                            auth_realm=realm, auth_nonce=nonce, auth_qop=qop
+                        )
+                if resp:
+                    head_b, body_b = resp.split(b"\r\n\r\n", 1)
+                    head_b = head_b.replace(remote_addr, local_addr)
+                    body_b = body_b.replace(remote_addr, local_addr)
+                    head_b = re.sub(
+                        rb"(?i)Content-Length:\s*\d+",
+                        f"Content-Length: {len(body_b)}".encode("ascii"),
+                        head_b,
+                    )
+                    cli.sendall(head_b + b"\r\n\r\n" + body_b + up_extra)
+                if method == "PLAY" and resp and b"200 OK" in resp:
+                    assert up is not None
+                    cli.settimeout(None)
+                    up.settimeout(None)
+
+                    def _pipe(src: socket.socket, dst: socket.socket) -> None:
+                        try:
+                            while not self._stop.is_set():
+                                data = src.recv(65536)
+                                if not data:
+                                    break
+                                dst.sendall(data)
+                        except OSError:
+                            pass
+
+                    t1 = threading.Thread(target=_pipe, args=(cli, up), daemon=True)
+                    t2 = threading.Thread(target=_pipe, args=(up, cli), daemon=True)
+                    t1.start()
+                    t2.start()
+                    t1.join()
+                    t2.join()
+                    break
+        except OSError:
+            pass
+        finally:
+            for sock in (cli, up, self._srv):
+                if sock is not None:
+                    with contextlib.suppress(OSError):
+                        sock.close()
+
+    def isOpened(self) -> bool:
+        return bool(self._cap.isOpened())
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        return self._cap.read()
+
+    def set(self, prop_id: int, value: float) -> bool:
+        return bool(self._cap.set(prop_id, value))
+
+    def release(self) -> None:
+        self._stop.set()
+        with contextlib.suppress(OSError):
+            self._srv.close()
+        with contextlib.suppress(cv2.error, AttributeError):
+            self._cap.release()
 
 
 CAMERA_SOURCE: int | str = parse_camera_source(None)
@@ -572,7 +830,7 @@ def _open_webcam(source: int | str = WEBCAM_INDEX) -> cv2.VideoCapture | HttpSna
     parsed = parse_camera_source(source)
     if isinstance(parsed, str) and parsed.lower().startswith(("http://", "https://")):
         lower_path = urllib.parse.urlsplit(parsed).path.lower()
-        if lower_path.endswith(("/picture", ".jpg", ".jpeg")):
+        if lower_path.endswith(("/picture", "/snapshot", ".jpg", ".jpeg")):
             snap = HttpSnapshotCapture(parsed)
             if snap.isOpened():
                 return snap
@@ -597,10 +855,25 @@ def _open_webcam(source: int | str = WEBCAM_INDEX) -> cv2.VideoCapture | HttpSna
 
     if not cap.isOpened():
         cap.release()
-        # Fallback for Hikvision cameras whose RTSP daemon returns 500 SETUP error.
         if isinstance(parsed, str) and parsed.lower().startswith("rtsp://"):
-            snap_url = _hikvision_snapshot_url(parsed)
-            if snap_url:
+            parts = urllib.parse.urlsplit(parsed)
+            if parts.hostname and (parts.username or parts.password):
+                relay = RtspDigestRelayCapture(parsed)
+                if relay.isOpened():
+                    print(
+                        "[CAMERA] Connected at full RTSP FPS via local Digest relay "
+                        f"'{mask_stream_credentials(parsed)}'"
+                    )
+                    return relay
+                relay.release()
+            # Fallback for Hikvision ISAPI or ONVIF HTTP snapshot endpoints.
+        if isinstance(parsed, str) and parsed.lower().startswith("rtsp://"):
+            fallback_urls: list[str] = []
+            hik_url = _hikvision_snapshot_url(parsed)
+            if hik_url:
+                fallback_urls.append(hik_url)
+            fallback_urls.extend(_onvif_snapshot_urls(parsed))
+            for snap_url in fallback_urls:
                 snap = HttpSnapshotCapture(snap_url)
                 if snap.isOpened():
                     print(
@@ -856,6 +1129,24 @@ def average_normalized_embedding(
     return (mean_embedding / norm).astype(np.float32)
 
 
+def _effective_liveness_threshold(
+    bbox_xyxy: tuple[int, int, int, int],
+    base_threshold: float,
+) -> float:
+    """Scale liveness threshold for small/distant overhead CCTV faces.
+
+    MiniFASNet loses skin-texture detail on compressed <80px CCTV crops and
+    can score real walking faces 0.07-0.21; keep strict ``base_threshold``
+    for close faces (>=80px) where phone/photo proxies are held up.
+    """
+    face_dim = max(bbox_xyxy[2] - bbox_xyxy[0], bbox_xyxy[3] - bbox_xyxy[1])
+    if face_dim < 55:
+        return min(float(base_threshold), 0.05)
+    if face_dim < 80:
+        return min(float(base_threshold), 0.20)
+    return float(base_threshold)
+
+
 def process_attendance_frame(
     frame: np.ndarray,
     face_app: FaceAnalysis,
@@ -897,14 +1188,17 @@ def process_attendance_frame(
                 continue
             matched_name, best_score = _find_best_match(emb, db, threshold)
             clamped_bbox = _clamp_bbox(face.bbox, frame.shape)
-            if (clamped_bbox[2] - clamped_bbox[0]) < 24 or (
+            if (clamped_bbox[2] - clamped_bbox[0]) < 16 or (
                 clamped_bbox[3] - clamped_bbox[1]
-            ) < 24:
+            ) < 16:
                 continue
 
             if require_liveness and detector is not None:
+                effective_liv_thresh = _effective_liveness_threshold(
+                    clamped_bbox, liveness_threshold
+                )
                 live_info = detector.predict(  # type: ignore[attr-defined]
-                    frame, face.bbox, threshold=liveness_threshold
+                    frame, face.bbox, threshold=effective_liv_thresh
                 )
                 is_real = bool(live_info["is_real"])
                 liveness_score = float(live_info["liveness_score"])

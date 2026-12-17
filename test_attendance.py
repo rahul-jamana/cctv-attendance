@@ -73,6 +73,10 @@ class TestCameraAndRtspHelpers(unittest.TestCase):
             core.parse_camera_source("rtsp://admin:bec@2020@192.168.1.70:554/Streaming/Channels/101"),
             "rtsp://admin:bec%402020@192.168.1.70:554/Streaming/Channels/101",
         )
+        self.assertEqual(
+            core.parse_camera_source("rtsp://admin:Ayush#2026@192.168.1.4:554/Streaming/Channels/101"),
+            "rtsp://admin:Ayush%232026@192.168.1.4:554/Streaming/Channels/101",
+        )
 
         rtsp_url = "rtsp://admin:SuperSecret@192.168.1.50:554/Streaming/Channels/101"
         self.assertEqual(core.parse_camera_source(rtsp_url), rtsp_url)
@@ -706,8 +710,68 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
                 self.assertEqual(res.status_code, 200)
                 self.assertEqual(res.json()["det_size"], 640)
 
+                res_long = client.post(
+                    "/api/settings",
+                    json={"threshold": 0.40, "consecutive_required": 3, "det_size": 1280},
+                )
+                self.assertEqual(res_long.status_code, 200)
+                self.assertEqual(res_long.json()["det_size"], 1280)
+
                 reboot_res = client.post("/api/camera/reboot")
                 self.assertEqual(reboot_res.status_code, 400)
+
+    def test_distant_small_face_18px_is_processed(self) -> None:
+        emb = _unit_vec(7)
+        fake_app = _FakeFaceApp(lambda _f: [_FakeFace([100, 100, 118, 118], emb)])
+        fake_live = _StubLivenessDetector(
+            lambda _f, _b, _t: {
+                "is_real": True,
+                "liveness_score": 0.91,
+                "spoof_type": "Real",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            att_csv = os.path.join(tmp, "attendance.csv")
+            dets, marked = core.process_attendance_frame(
+                frame=np.zeros((720, 1280, 3), dtype=np.uint8),
+                face_app=fake_app,
+                db={"Alice": emb},
+                consecutive_counts={},
+                session_logged=set(),
+                threshold=0.40,
+                consecutive_required=1,
+                attendance_path=att_csv,
+                liveness_detector=fake_live,
+                require_liveness=True,
+            )
+            self.assertEqual(len(dets), 1)
+            self.assertEqual(dets[0]["name"], "Alice")
+            self.assertEqual(marked, ["Alice"])
+
+    def test_cctv_adaptive_liveness_threshold_scales_for_distant_faces(self) -> None:
+        self.assertAlmostEqual(
+            core._effective_liveness_threshold((0, 0, 35, 40), 0.45), 0.05
+        )
+        self.assertAlmostEqual(
+            core._effective_liveness_threshold((0, 0, 65, 70), 0.45), 0.20
+        )
+        self.assertAlmostEqual(
+            core._effective_liveness_threshold((0, 0, 140, 160), 0.45), 0.45
+        )
+
+    def test_rtsp_digest_header_decodes_and_hashes(self) -> None:
+        hdr = core._build_rtsp_digest_header(
+            user="admin",
+            password="Ayush#2026",
+            method="DESCRIBE",
+            uri="rtsp://192.168.1.65:554/Streaming/Channels/101",
+            realm="IP Camera",
+            nonce="abc123",
+        )
+        self.assertIn('Digest username="admin"', hdr)
+        self.assertIn('realm="IP Camera"', hdr)
+        self.assertIn('nonce="abc123"', hdr)
+        self.assertIn('response="', hdr)
 
 
 if __name__ == "__main__":

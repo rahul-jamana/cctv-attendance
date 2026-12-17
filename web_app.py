@@ -42,7 +42,7 @@ class SettingsPayload(BaseModel):
     )
     liveness_enabled: bool = Field(default=core.LIVENESS_ENABLED)
     liveness_threshold: float = Field(default=core.LIVENESS_THRESHOLD, ge=0.10, le=0.95)
-    det_size: int = Field(default=480, ge=320, le=1280)
+    det_size: int = Field(default=640, ge=320, le=1280)
     camera_source: str | None = Field(default=None)
 
 
@@ -78,7 +78,7 @@ class AttendanceWebState:
         self.liveness_threshold = float(
             saved.get("liveness_threshold", core.LIVENESS_THRESHOLD)
         )
-        self.det_size = int(saved.get("det_size", 480))
+        self.det_size = int(saved.get("det_size", 640))
         if core.CAMERA_SOURCE_ENV:
             self.camera_source: int | str = core.CAMERA_SOURCE
         elif "camera_source" in saved:
@@ -605,6 +605,7 @@ def _server_mjpeg_generator(
                 liv_enabled = state.liveness_enabled
                 liv_thresh = state.liveness_threshold
                 att_path = state.attendance_path
+                det_sz = state.det_size
                 live_det = (
                     (liveness_detector or state.get_liveness_detector())
                     if liv_enabled
@@ -622,14 +623,15 @@ def _server_mjpeg_generator(
                     latest_req_streak = req_streak
                 return
 
-            # Downscale >960px frames for faster CPU inference and tighter box sync
+            # Keep up to max(960, det_size) width so 1280px long-distance mode stays sharp
+            max_infer_width = max(960, int(det_sz))
             infer_frame = work_frame
             scale_back = 1.0
-            if work_frame.shape[1] > 960:
-                scale_back = float(work_frame.shape[1]) / 960.0
+            if work_frame.shape[1] > max_infer_width:
+                scale_back = float(work_frame.shape[1]) / float(max_infer_width)
                 infer_frame = cv2.resize(
                     work_frame,
-                    (960, max(1, int(work_frame.shape[0] / scale_back))),
+                    (max_infer_width, max(1, int(work_frame.shape[0] / scale_back))),
                 )
 
             new_spoofs: list[dict[str, object]] = []
@@ -814,7 +816,7 @@ def _server_mjpeg_generator(
                     + encoded.tobytes()
                     + b"\r\n"
                 )
-            time.sleep(0.05)
+            time.sleep(0.03)
     finally:
         stream.release()
         state.server_cam_active = False
@@ -1299,6 +1301,7 @@ __BASE_CSS__
               <option value="480" selected>480px — Fast CPU (Doorway / Close)</option>
               <option value="640">640px — Balanced</option>
               <option value="960">960px — Distant / Wide Classroom</option>
+              <option value="1280">1280px — Long Distance CCTV (Best Range)</option>
             </select>
           </div>
         </section>
@@ -1431,7 +1434,12 @@ __BASE_CSS__
       }
       if (data.det_size !== undefined) {
         detSizeSelect.value = String(data.det_size);
-        detSizeVal.textContent = data.det_size <= 480 ? `${data.det_size}px (Fast)` : `${data.det_size}px`;
+        detSizeVal.textContent =
+          data.det_size <= 480
+            ? `${data.det_size}px (Fast)`
+            : data.det_size >= 1280
+            ? `${data.det_size}px (Long Range)`
+            : `${data.det_size}px`;
       }
       if (data.device) {
         document.getElementById("modelPill").textContent = `Model: ${data.model_pack} (${data.device} · ${data.det_size || 480}px)`;
@@ -1733,7 +1741,12 @@ __BASE_CSS__
       thresholdVal.textContent = threshold.toFixed(2);
       streakVal.textContent = String(consecutive_required);
       livenessVal.textContent = liveness_threshold.toFixed(2);
-      detSizeVal.textContent = det_size <= 480 ? `${det_size}px (Fast)` : `${det_size}px`;
+      detSizeVal.textContent =
+        det_size <= 480
+          ? `${det_size}px (Fast)`
+          : det_size >= 1280
+          ? `${det_size}px (Long Range)`
+          : `${det_size}px`;
       const payload = {
         threshold,
         consecutive_required,
