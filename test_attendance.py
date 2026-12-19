@@ -839,6 +839,36 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
                 self.assertEqual(del_res.status_code, 200)
                 self.assertEqual(del_res.json()["cameras"], [])
 
+    def test_teacher_dashboard_classroom_mapping_and_state(self) -> None:
+        self.assertEqual(web_app._classroom_label("D1 - 1st Floor", 0), "Classroom 1")
+        self.assertEqual(web_app._classroom_label("D8 - Camera 01", 7), "Classroom 8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = web_app.AttendanceWebState(
+                embeddings_path=os.path.join(tmp, "embeddings.pkl"),
+                attendance_path=os.path.join(tmp, "attendance.csv"),
+                settings_path=os.path.join(tmp, "settings.json"),
+            )
+            st.cameras = [
+                {"id": "c1", "name": "D1 - 1st Floor", "source": "0"},
+                {"id": "c8", "name": "D8 - Camera 01", "source": "0"},
+            ]
+            with patch.object(web_app, "state", st):
+                client = TestClient(web_app.app)
+                page = client.get("/teacher-dashboard")
+                self.assertEqual(page.status_code, 200)
+                self.assertIn("Teacher Attendance Dashboard", page.text)
+                self.assertIn("Start Attendance", page.text)
+
+                tstate = client.get("/api/teacher/state").json()
+                self.assertEqual(
+                    [c["classroom"] for c in tstate["classrooms"]],
+                    ["Classroom 1", "Classroom 8"],
+                )
+
+                stop_res = client.post("/api/teacher/stop", json={"cam_id": "c8"})
+                self.assertEqual(stop_res.status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

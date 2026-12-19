@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import os
+import re
 import threading
 import time
 import uuid
@@ -52,6 +53,13 @@ class CameraCreatePayload(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=60)
     source: str = Field(..., min_length=1)
+
+
+class TeacherControlPayload(BaseModel):
+    """Payload for starting or stopping a timed teacher classroom scan."""
+
+    cam_id: str = Field(..., min_length=1)
+    duration_seconds: int = Field(default=300, ge=30, le=3600)
 
 
 class AttendanceWebState:
@@ -120,6 +128,7 @@ class AttendanceWebState:
         )
         self.multi_cam_stops: dict[str, threading.Event] = {}
         self.multi_cam_counts: dict[str, dict[str, int]] = {}
+        self.teacher_sessions: dict[str, dict[str, object]] = {}
 
     def persist_settings(self) -> None:
         """Save current settings to ``settings.json`` when configured."""
@@ -248,6 +257,10 @@ async def lifespan(_app: FastAPI):
     state.server_cam_stop.set()
     for stop_ev in list(state.multi_cam_stops.values()):
         stop_ev.set()
+    for sess in list(state.teacher_sessions.values()):
+        ev = sess.get("stop_event")
+        if isinstance(ev, threading.Event):
+            ev.set()
 
 
 app = FastAPI(title="Face Recognition Attendance Web App", lifespan=lifespan)
@@ -269,6 +282,213 @@ def register_page() -> HTMLResponse:
 def multi_camera_page() -> HTMLResponse:
     """Serve the Hikvision-style multi-camera grid monitoring UI."""
     return HTMLResponse(content=MULTI_UI_HTML)
+
+
+@app.get("/teacher-dashboard", response_class=HTMLResponse)
+def teacher_dashboard_page() -> HTMLResponse:
+    """Serve the simplified Teacher Attendance Dashboard (no CCTV video)."""
+    return HTMLResponse(content=TEACHER_UI_HTML)
+
+
+def _classroom_label(cam_name: str, index: int) -> str:
+    """Map camera names like ``D8 - Camera 01`` to ``Classroom 8``."""
+    match = re.match(r"^\s*D(\d+)\b", cam_name.strip(), re.IGNORECASE)
+    if match:
+        return f"Classroom {match.group(1)}"
+    return f"Classroom {index + 1}"
+
+
+def _teacher_state_snapshot() -> dict[str, object]:
+    now = time.monotonic()
+    with state.lock:
+        db = core.load_embeddings(state.embeddings_path)
+        classrooms: list[dict[str, object]] = []
+        for idx, cam in enumerate(state.cameras):
+            cid = cam["id"]
+            sess = state.teacher_sessions.get(cid)
+            active = bool(sess and sess.get("active"))
+            ends_at = float(sess.get("ends_at", 0.0)) if sess else 0.0
+            remaining = max(0, int(ends_at - now)) if active else 0
+            classrooms.append(
+                {
+                    "id": cid,
+                    "classroom": _classroom_label(cam["name"], idx),
+                    "camera_name": cam["name"],
+                    "active": active,
+                    "remaining_seconds": remaining,
+                    "marked_students": list(sess.get("marked_students", []))
+                    if sess
+                    else [],
+                    "error": sess.get("error") if sess else None,
+                }
+            )
+        return {
+            "enrolled_count": len(db),
+            "classrooms": classrooms,
+        }
+
+
+def _run_teacher_attendance_worker(
+    cam_id: str,
+    source: str,
+    duration_seconds: int,
+    stop_event: threading.Event,
+) -> None:
+    """Scan one classroom camera in the background for ``duration_seconds``."""
+    face_app = state.get_face_app()
+    liveness_detector = (
+        state.get_liveness_detector() if state.liveness_enabled else None
+    )
+    try:
+        stream = core.ThreadedVideoStream(source, opener=core._open_webcam)
+    except RuntimeError as exc:
+        with state.lock:
+            sess = state.teacher_sessions.get(cam_id)
+            if sess is not None:
+                sess["active"] = False
+                sess["error"] = str(exc)
+        return
+
+    counts_local: dict[str, int] = {}
+    ends_at = time.monotonic() + float(duration_seconds)
+    try:
+        while not stop_event.is_set() and time.monotonic() < ends_at:
+            ret, frame = stream.read(timeout=1.0)
+            if not ret or frame is None:
+                time.sleep(0.05)
+                continue
+
+            with state.lock:
+                db = core.load_embeddings(state.embeddings_path)
+                threshold = state.threshold
+                req_streak = state.consecutive_required
+                liv_enabled = state.liveness_enabled
+                liv_thresh = state.liveness_threshold
+                att_path = state.attendance_path
+                det_sz = state.det_size
+                live_det = (
+                    (liveness_detector or state.get_liveness_detector())
+                    if liv_enabled
+                    else None
+                )
+                logged_copy = set(state.session_logged)
+
+            if not db:
+                time.sleep(0.5)
+                continue
+
+            max_infer_width = max(960, int(det_sz))
+            infer_frame = frame
+            if frame.shape[1] > max_infer_width:
+                scale_back = float(frame.shape[1]) / float(max_infer_width)
+                infer_frame = cv2.resize(
+                    frame,
+                    (max_infer_width, max(1, int(frame.shape[0] / scale_back))),
+                )
+
+            new_spoofs: list[dict[str, object]] = []
+            with state.infer_lock:
+                dets, newly_marked = core.process_attendance_frame(
+                    frame=infer_frame,
+                    face_app=face_app,
+                    db=db,
+                    consecutive_counts=counts_local,
+                    session_logged=logged_copy,
+                    threshold=threshold,
+                    consecutive_required=req_streak,
+                    attendance_path=att_path,
+                    liveness_detector=live_det,
+                    liveness_threshold=liv_thresh,
+                    require_liveness=liv_enabled,
+                    spoof_events=new_spoofs,
+                )
+
+            now_str = time.strftime("%H:%M:%S")
+            with state.lock:
+                state.session_logged.update(newly_marked)
+                _record_spoof_events(new_spoofs)
+                _record_live_detections(dets)
+                sess = state.teacher_sessions.get(cam_id)
+                if sess is not None:
+                    marked_list = sess.setdefault("marked_students", [])
+                    if isinstance(marked_list, list):
+                        seen = {
+                            str(item.get("name"))
+                            for item in marked_list
+                            if isinstance(item, dict)
+                        }
+                        # Include anyone recognized in this class (newly marked or already in session)
+                        for d in dets:
+                            nm = str(d.get("name", ""))
+                            if (
+                                d.get("marked")
+                                and nm
+                                and not nm.startswith("Unknown")
+                                and nm not in seen
+                            ):
+                                marked_list.append({"name": nm, "time": now_str})
+                                seen.add(nm)
+            time.sleep(0.2)
+    finally:
+        stream.release()
+        with state.lock:
+            sess = state.teacher_sessions.get(cam_id)
+            if sess is not None:
+                sess["active"] = False
+
+
+@app.get("/api/teacher/state")
+def get_teacher_state() -> dict[str, object]:
+    """Return classrooms and real-time attendance progress for teachers."""
+    return _teacher_state_snapshot()
+
+
+@app.post("/api/teacher/start")
+def start_teacher_attendance(payload: TeacherControlPayload) -> dict[str, object]:
+    """Start a timed (default 5-minute) attendance scan for one classroom."""
+    with state.lock:
+        cam = next((c for c in state.cameras if c["id"] == payload.cam_id), None)
+        if cam is None:
+            raise HTTPException(status_code=404, detail="Classroom camera not found.")
+        old = state.teacher_sessions.get(payload.cam_id)
+        if old is not None:
+            old_ev = old.get("stop_event")
+            if isinstance(old_ev, threading.Event):
+                old_ev.set()
+
+        stop_ev = threading.Event()
+        now = time.monotonic()
+        state.teacher_sessions[payload.cam_id] = {
+            "cam_id": payload.cam_id,
+            "stop_event": stop_ev,
+            "started_at": now,
+            "ends_at": now + float(payload.duration_seconds),
+            "active": True,
+            "marked_students": [],
+            "error": None,
+        }
+        source = cam["source"]
+
+    threading.Thread(
+        target=_run_teacher_attendance_worker,
+        args=(payload.cam_id, source, payload.duration_seconds, stop_ev),
+        name=f"TeacherScan-{payload.cam_id}",
+        daemon=True,
+    ).start()
+    return _teacher_state_snapshot()
+
+
+@app.post("/api/teacher/stop")
+def stop_teacher_attendance(payload: TeacherControlPayload) -> dict[str, object]:
+    """Stop an active teacher attendance scan early."""
+    with state.lock:
+        sess = state.teacher_sessions.get(payload.cam_id)
+        if sess is not None:
+            ev = sess.get("stop_event")
+            if isinstance(ev, threading.Event):
+                ev.set()
+            sess["active"] = False
+    return _teacher_state_snapshot()
 
 
 def _serialized_cameras() -> list[dict[str, object]]:
@@ -1446,6 +1666,7 @@ __BASE_CSS__
     <nav class="nav-tabs">
       <a class="nav-tab active" href="/">Live Attendance</a>
       <a class="nav-tab" href="/multi">Multi-Camera Grid</a>
+      <a class="nav-tab" href="/teacher-dashboard">Teacher Dashboard</a>
       <a class="nav-tab" href="/register">+ Register Face</a>
     </nav>
 
@@ -2105,6 +2326,7 @@ __BASE_CSS__
     <nav class="nav-tabs">
       <a class="nav-tab" href="/">Live Attendance</a>
       <a class="nav-tab" href="/multi">Multi-Camera Grid</a>
+      <a class="nav-tab" href="/teacher-dashboard">Teacher Dashboard</a>
       <a class="nav-tab active" href="/register">+ Register Face</a>
     </nav>
 
@@ -2642,6 +2864,7 @@ __BASE_CSS__
     <nav class="nav-tabs">
       <a class="nav-tab" href="/">Live Attendance</a>
       <a class="nav-tab active" href="/multi">Multi-Camera Grid</a>
+      <a class="nav-tab" href="/teacher-dashboard">Teacher Dashboard</a>
       <a class="nav-tab" href="/register">+ Register Face</a>
     </nav>
 
@@ -3026,6 +3249,252 @@ __BASE_CSS__
     loadCameras();
     refreshState();
     setInterval(refreshState, 1000);
+  </script>
+</body>
+</html>
+""".replace("__BASE_CSS__", BASE_CSS)
+
+
+TEACHER_UI_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Teacher Attendance Dashboard</title>
+  <style>
+__BASE_CSS__
+    .teacher-wrap {
+      max-width: 780px;
+      margin: 0 auto;
+    }
+    .room-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      margin-bottom: 16px;
+    }
+    .room-row select {
+      flex: 1;
+      min-width: 220px;
+      padding: 11px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #090e1a;
+      color: var(--text);
+      font-size: 1rem;
+      font-weight: 600;
+    }
+    .stat-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    @media (max-width: 640px) {
+      .stat-grid { grid-template-columns: 1fr; }
+    }
+    .stat-box {
+      background: #090e1a;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+      text-align: center;
+    }
+    .stat-label {
+      color: var(--muted);
+      font-size: 0.8rem;
+      margin-bottom: 6px;
+    }
+    .stat-value {
+      font-size: 1.55rem;
+      font-weight: 800;
+    }
+    .student-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .student-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 1px solid rgba(34, 197, 94, 0.45);
+      background: rgba(34, 197, 94, 0.10);
+      font-size: 0.95rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container teacher-wrap">
+    <header>
+      <div>
+        <h1>Teacher Attendance Dashboard</h1>
+        <div class="subtitle">Select your classroom and click Start Attendance (auto-scans for 5 minutes)</div>
+      </div>
+      <div class="pills">
+        <span class="pill" id="enrolledPill">Enrolled Students: 0</span>
+      </div>
+    </header>
+
+    <section class="card" style="margin-bottom: 16px;">
+      <h2>Select Classroom</h2>
+      <div class="room-row">
+        <select id="roomSelect"></select>
+        <button class="btn-green" id="btnStartClass" type="button" style="padding: 11px 20px; font-size: 0.95rem;">Start Attendance (5 Min)</button>
+        <button class="btn-danger" id="btnStopClass" type="button" style="padding: 11px 20px; font-size: 0.95rem; display: none;">Stop Attendance</button>
+      </div>
+      <div id="teacherStatus" class="empty-note">Ready — select a classroom and press Start Attendance.</div>
+    </section>
+
+    <div class="stat-grid">
+      <div class="stat-box">
+        <div class="stat-label">Classroom Status</div>
+        <div class="stat-value" id="statusVal" style="color: var(--muted);">Idle</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-label">Time Remaining</div>
+        <div class="stat-value" id="timerVal">05:00</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-label">Students Marked</div>
+        <div class="stat-value" id="markedVal" style="color: var(--green);">0</div>
+      </div>
+    </div>
+
+    <section class="card">
+      <h2>
+        <span>Present Students in This Class</span>
+        <span class="empty-note" id="classLabelNote">—</span>
+      </h2>
+      <div class="student-list" id="studentList">
+        <span class="empty-note">No students marked yet. Click Start Attendance to begin scanning.</span>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const roomSelect = document.getElementById("roomSelect");
+    const btnStartClass = document.getElementById("btnStartClass");
+    const btnStopClass = document.getElementById("btnStopClass");
+    const teacherStatus = document.getElementById("teacherStatus");
+    const statusVal = document.getElementById("statusVal");
+    const timerVal = document.getElementById("timerVal");
+    const markedVal = document.getElementById("markedVal");
+    const studentList = document.getElementById("studentList");
+    const classLabelNote = document.getElementById("classLabelNote");
+    let classrooms = [];
+
+    function fmtTime(sec) {
+      const s = Math.max(0, Math.floor(sec || 0));
+      const mm = String(Math.floor(s / 60)).padStart(2, "0");
+      const ss = String(s % 60).padStart(2, "0");
+      return `${mm}:${ss}`;
+    }
+
+    function renderTeacherState(data) {
+      document.getElementById("enrolledPill").textContent = `Enrolled Students: ${data.enrolled_count || 0}`;
+      classrooms = data.classrooms || [];
+
+      const prevSelected = roomSelect.value;
+      roomSelect.innerHTML = "";
+      if (classrooms.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "No classrooms configured yet";
+        roomSelect.appendChild(opt);
+      } else {
+        classrooms.forEach((c) => {
+          const opt = document.createElement("option");
+          opt.value = c.id;
+          opt.textContent = c.active ? `${c.classroom} (Scanning...)` : c.classroom;
+          roomSelect.appendChild(opt);
+        });
+        if (prevSelected && classrooms.some((c) => c.id === prevSelected)) {
+          roomSelect.value = prevSelected;
+        }
+      }
+
+      const current = classrooms.find((c) => c.id === roomSelect.value) || classrooms[0];
+      if (!current) {
+        btnStartClass.disabled = true;
+        return;
+      }
+      btnStartClass.disabled = false;
+      classLabelNote.textContent = current.classroom;
+
+      if (current.active) {
+        btnStartClass.style.display = "none";
+        btnStopClass.style.display = "inline-block";
+        statusVal.textContent = "Scanning";
+        statusVal.style.color = "var(--green)";
+        timerVal.textContent = fmtTime(current.remaining_seconds);
+        teacherStatus.textContent = `${current.classroom} attendance is scanning in the background (auto-stops after 5 minutes).`;
+      } else {
+        btnStartClass.style.display = "inline-block";
+        btnStopClass.style.display = "none";
+        statusVal.textContent = current.error ? "Offline" : "Idle";
+        statusVal.style.color = current.error ? "var(--red)" : "var(--muted)";
+        timerVal.textContent = "05:00";
+        teacherStatus.textContent = current.error
+          ? `Camera error: ${current.error}`
+          : `Ready — click Start Attendance to scan ${current.classroom} for 5 minutes.`;
+      }
+
+      const students = current.marked_students || [];
+      markedVal.textContent = String(students.length);
+      studentList.innerHTML = "";
+      if (students.length === 0) {
+        studentList.innerHTML = '<span class="empty-note">No students marked yet in this session.</span>';
+      } else {
+        students.forEach((st, i) => {
+          const row = document.createElement("div");
+          row.className = "student-item";
+          const left = document.createElement("strong");
+          left.style.color = "var(--green)";
+          left.textContent = `${i + 1}. ${st.name} ✓`;
+          const right = document.createElement("span");
+          right.className = "empty-note";
+          right.textContent = st.time || "";
+          row.appendChild(left);
+          row.appendChild(right);
+          studentList.appendChild(row);
+        });
+      }
+    }
+
+    async function refreshTeacher() {
+      const res = await fetch("/api/teacher/state");
+      if (res.ok) renderTeacherState(await res.json());
+    }
+
+    btnStartClass.onclick = async () => {
+      const cam_id = roomSelect.value;
+      if (!cam_id) return;
+      const res = await fetch("/api/teacher/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cam_id, duration_seconds: 300 }),
+      });
+      if (res.ok) renderTeacherState(await res.json());
+    };
+
+    btnStopClass.onclick = async () => {
+      const cam_id = roomSelect.value;
+      if (!cam_id) return;
+      const res = await fetch("/api/teacher/stop", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cam_id }),
+      });
+      if (res.ok) renderTeacherState(await res.json());
+    };
+
+    roomSelect.onchange = refreshTeacher;
+    refreshTeacher();
+    setInterval(refreshTeacher, 1000);
   </script>
 </body>
 </html>
