@@ -2665,6 +2665,10 @@ __BASE_CSS__
         <button class="btn-green" id="btnStartAll" type="button">Start All</button>
         <button class="btn-danger" id="btnStopAll" type="button">Stop All</button>
       </div>
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+        <span style="font-size:0.84rem; color:var(--muted);">Select Cameras:</span>
+        <div class="live-strip" id="camPickerBar" style="margin-top:0;"></div>
+      </div>
       <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
         <span style="font-size:0.84rem; color:var(--muted);">Live Scanned Now:</span>
         <div class="live-strip" id="multiLiveStrip" style="margin-top:0;">
@@ -2682,14 +2686,76 @@ __BASE_CSS__
     const camSourceInput = document.getElementById("camSourceInput");
     const layoutSelect = document.getElementById("layoutSelect");
     const showCountSelect = document.getElementById("showCountSelect");
+    const camPickerBar = document.getElementById("camPickerBar");
     let savedCameras = [];
     const runningSet = new Set();
+    let selectedIds = null;
+
+    function syncSelectedIds(cameras) {
+      const validIds = new Set(cameras.map((c) => c.id));
+      if (selectedIds === null) {
+        try {
+          const raw = localStorage.getItem("multi_selected_cam_ids");
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) {
+              selectedIds = new Set(parsed.filter((id) => validIds.has(id)));
+            }
+          }
+        } catch (_) {}
+      }
+      if (selectedIds === null) {
+        selectedIds = new Set(cameras.map((c) => c.id));
+      } else {
+        selectedIds = new Set([...selectedIds].filter((id) => validIds.has(id)));
+      }
+      try {
+        localStorage.setItem("multi_selected_cam_ids", JSON.stringify([...selectedIds]));
+      } catch (_) {}
+    }
+
+    function renderCameraPicker() {
+      if (!camPickerBar) return;
+      camPickerBar.innerHTML = "";
+      if (savedCameras.length === 0) {
+        camPickerBar.innerHTML = '<span class="empty-note">No saved cameras.</span>';
+        return;
+      }
+      const allBtn = document.createElement("button");
+      allBtn.type = "button";
+      allBtn.textContent = "All";
+      allBtn.style.cssText = "padding:4px 10px; font-size:0.78rem; border-radius:999px;";
+      allBtn.className = selectedIds.size === savedCameras.length ? "btn-primary" : "";
+      allBtn.onclick = () => {
+        selectedIds = new Set(savedCameras.map((c) => c.id));
+        showCountSelect.value = "all";
+        renderGrid(savedCameras);
+      };
+      camPickerBar.appendChild(allBtn);
+
+      savedCameras.forEach((cam) => {
+        const isOn = selectedIds.has(cam.id);
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.style.cssText = "padding:4px 10px; font-size:0.78rem; border-radius:999px;";
+        chip.className = isOn ? (runningSet.has(cam.id) ? "btn-green" : "btn-primary") : "";
+        chip.style.opacity = isOn ? "1" : "0.6";
+        chip.textContent = (isOn ? "✓ " : "") + cam.name;
+        chip.onclick = async () => {
+          if (selectedIds.has(cam.id)) {
+            selectedIds.delete(cam.id);
+            await stopTile(cam.id);
+          } else {
+            selectedIds.add(cam.id);
+          }
+          renderGrid(savedCameras);
+        };
+        camPickerBar.appendChild(chip);
+      });
+    }
 
     function getVisibleCameras() {
-      const cnt = showCountSelect.value;
-      if (cnt === "all") return savedCameras;
-      const limit = parseInt(cnt, 10);
-      return Number.isFinite(limit) ? savedCameras.slice(0, limit) : savedCameras;
+      return savedCameras.filter((cam) => selectedIds && selectedIds.has(cam.id));
     }
 
     function applyGridLayout() {
@@ -2745,11 +2811,17 @@ __BASE_CSS__
 
     function renderGrid(cameras) {
       savedCameras = cameras || [];
+      syncSelectedIds(savedCameras);
+      renderCameraPicker();
       applyGridLayout();
       camGrid.innerHTML = "";
       const visibleCameras = getVisibleCameras();
+      if (savedCameras.length === 0) {
+        camGrid.innerHTML = '<section class="card" style="grid-column: 1 / -1; text-align:center; padding:32px; color:var(--muted);">No classroom cameras added yet. Add cameras above and click <b>Start All</b>.</section>';
+        return;
+      }
       if (visibleCameras.length === 0) {
-        camGrid.innerHTML = '<section class="card" style="grid-column: 1 / -1; text-align:center; padding:32px; color:var(--muted);">No classroom cameras added yet. Add up to 4–9 cameras above (e.g., D7, D8, D5, D6) and click <b>Start All</b>.</section>';
+        camGrid.innerHTML = '<section class="card" style="grid-column: 1 / -1; text-align:center; padding:32px; color:var(--muted);">All cameras are currently hidden. Click any camera pill under <b>Select Cameras</b> above (or click <b>All</b>) to show them again.</section>';
         return;
       }
 
@@ -2788,12 +2860,23 @@ __BASE_CSS__
         btnFs.textContent = "⛶ Fullscreen";
         btnFs.onclick = () => toggleTileFullscreen(tile);
 
+        const btnHide = document.createElement("button");
+        btnHide.textContent = "×";
+        btnHide.title = "Hide from screen (keeps camera saved)";
+        btnHide.onclick = async () => {
+          selectedIds.delete(cam.id);
+          await stopTile(cam.id);
+          renderGrid(savedCameras);
+        };
+
         const btnDel = document.createElement("button");
         btnDel.className = "btn-danger";
-        btnDel.textContent = "×";
-        btnDel.title = "Remove camera";
+        btnDel.textContent = "🗑";
+        btnDel.title = "Delete camera permanently";
         btnDel.onclick = async () => {
+          if (!confirm(`Permanently delete '${cam.name}'?`)) return;
           runningSet.delete(cam.id);
+          selectedIds.delete(cam.id);
           const res = await fetch(`/api/cameras/${encodeURIComponent(cam.id)}`, { method: "DELETE" });
           if (res.ok) {
             const d = await res.json();
@@ -2804,6 +2887,7 @@ __BASE_CSS__
         actions.appendChild(btnStart);
         actions.appendChild(btnStop);
         actions.appendChild(btnFs);
+        actions.appendChild(btnHide);
         actions.appendChild(btnDel);
         head.appendChild(title);
         head.appendChild(actions);
@@ -2836,6 +2920,7 @@ __BASE_CSS__
       const res = await fetch("/api/cameras");
       if (res.ok) {
         const d = await res.json();
+        if (selectedIds && d.camera_id) selectedIds.add(d.camera_id);
         renderGrid(d.cameras || []);
       }
     }
@@ -2883,6 +2968,7 @@ __BASE_CSS__
         camNameInput.value = "";
         camSourceInput.value = "";
         const d = await res.json();
+        if (selectedIds && d.camera_id) selectedIds.add(d.camera_id);
         renderGrid(d.cameras || []);
       }
     };
@@ -2909,7 +2995,16 @@ __BASE_CSS__
     };
 
     layoutSelect.onchange = applyGridLayout;
-    showCountSelect.onchange = () => renderGrid(savedCameras);
+    showCountSelect.onchange = () => {
+      const cnt = showCountSelect.value;
+      const list = cnt === "all" ? savedCameras : savedCameras.slice(0, parseInt(cnt, 10) || savedCameras.length);
+      const nextSet = new Set(list.map((c) => c.id));
+      savedCameras.forEach((c) => {
+        if (!nextSet.has(c.id) && runningSet.has(c.id)) stopTile(c.id);
+      });
+      selectedIds = nextSet;
+      renderGrid(savedCameras);
+    };
 
     loadCameras();
     refreshState();
