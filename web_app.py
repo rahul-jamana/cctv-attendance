@@ -987,8 +987,8 @@ def _server_mjpeg_generator(
                         hud_hint=hud_src,
                     )
 
-            disp_max_w = 640 if cam_id else 960
-            jpeg_quality = 62 if cam_id else 70
+            disp_max_w = 520 if cam_id else 960
+            jpeg_quality = 55 if cam_id else 70
             display_frame = frame
             if frame.shape[1] > disp_max_w:
                 scale = float(disp_max_w) / float(frame.shape[1])
@@ -1004,7 +1004,7 @@ def _server_mjpeg_generator(
                     + encoded.tobytes()
                     + b"\r\n"
                 )
-            time.sleep(0.06 if cam_id else 0.035)
+            time.sleep(0.08 if cam_id else 0.035)
     finally:
         stream.release()
         if cam_id is None:
@@ -2783,6 +2783,14 @@ __BASE_CSS__
       }
     }
 
+    function updateTileButtons(tile, isLive) {
+      if (!tile) return;
+      const startBtn = tile.querySelector(".btn-start");
+      const stopBtn = tile.querySelector(".btn-stop");
+      if (startBtn) startBtn.style.display = isLive ? "none" : "inline-block";
+      if (stopBtn) stopBtn.style.display = isLive ? "inline-block" : "none";
+    }
+
     function startTile(camId) {
       const tile = document.getElementById(`tile-${camId}`);
       if (!tile) return;
@@ -2794,6 +2802,7 @@ __BASE_CSS__
       if (empty) empty.style.display = "none";
       if (dot) dot.classList.add("live");
       runningSet.add(camId);
+      updateTileButtons(tile, true);
     }
 
     async function stopTile(camId) {
@@ -2807,6 +2816,7 @@ __BASE_CSS__
         img.style.display = "none";
         if (empty) empty.style.display = "block";
         if (dot) dot.classList.remove("live");
+        updateTileButtons(tile, false);
       }
       await fetch(`/api/multi_camera/stop/${encodeURIComponent(camId)}`, { method: "POST" });
     }
@@ -2848,13 +2858,17 @@ __BASE_CSS__
         const actions = document.createElement("div");
         actions.className = "cam-tile-actions";
 
+        const isLive = runningSet.has(cam.id);
         const btnStart = document.createElement("button");
-        btnStart.className = "btn-green";
+        btnStart.className = "btn-green btn-start";
         btnStart.textContent = "Start";
+        btnStart.style.display = isLive ? "none" : "inline-block";
         btnStart.onclick = () => startTile(cam.id);
 
         const btnStop = document.createElement("button");
+        btnStop.className = "btn-danger btn-stop";
         btnStop.textContent = "Stop";
+        btnStop.style.display = isLive ? "inline-block" : "none";
         btnStop.onclick = () => stopTile(cam.id);
 
         const btnFs = document.createElement("button");
@@ -2991,6 +3005,7 @@ __BASE_CSS__
           img.style.display = "none";
           if (empty) empty.style.display = "block";
           if (dot) dot.classList.remove("live");
+          updateTileButtons(tile, false);
         }
       });
       await fetch("/api/multi_camera/stop_all", { method: "POST" });
