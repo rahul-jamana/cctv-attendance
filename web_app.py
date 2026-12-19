@@ -2646,6 +2646,14 @@ __BASE_CSS__
         <input type="text" id="camNameInput" placeholder="Classroom name (e.g., D7 - Room 101)" style="width: 220px;" />
         <input type="text" id="camSourceInput" placeholder="rtsp://admin:Pass%23123@192.168.1.64:554/Streaming/Channels/101" style="flex: 1; min-width: 260px;" />
         <button class="btn-primary" id="btnAddCam" type="button">+ Add Camera</button>
+        <select id="showCountSelect" style="padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border); background: #090e1a; color: var(--text);">
+          <option value="all" selected>Show: All Cameras</option>
+          <option value="1">Show: 1 Camera</option>
+          <option value="2">Show: 2 Cameras</option>
+          <option value="4">Show: 4 Cameras</option>
+          <option value="6">Show: 6 Cameras</option>
+          <option value="8">Show: 8 Cameras</option>
+        </select>
         <select id="layoutSelect" style="padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border); background: #090e1a; color: var(--text);">
           <option value="auto" selected>Auto Grid</option>
           <option value="1">1×1 Single</option>
@@ -2671,8 +2679,16 @@ __BASE_CSS__
     const camNameInput = document.getElementById("camNameInput");
     const camSourceInput = document.getElementById("camSourceInput");
     const layoutSelect = document.getElementById("layoutSelect");
+    const showCountSelect = document.getElementById("showCountSelect");
     let savedCameras = [];
     const runningSet = new Set();
+
+    function getVisibleCameras() {
+      const cnt = showCountSelect.value;
+      if (cnt === "all") return savedCameras;
+      const limit = parseInt(cnt, 10);
+      return Number.isFinite(limit) ? savedCameras.slice(0, limit) : savedCameras;
+    }
 
     function applyGridLayout() {
       const val = layoutSelect.value;
@@ -2684,7 +2700,7 @@ __BASE_CSS__
       } else if (val === "3") {
         camGrid.classList.add("cols-3");
       } else {
-        const n = savedCameras.length;
+        const n = getVisibleCameras().length;
         camGrid.classList.add(n <= 1 ? "cols-1" : n <= 4 ? "cols-2" : "cols-3");
       }
     }
@@ -2729,12 +2745,13 @@ __BASE_CSS__
       savedCameras = cameras || [];
       applyGridLayout();
       camGrid.innerHTML = "";
-      if (savedCameras.length === 0) {
+      const visibleCameras = getVisibleCameras();
+      if (visibleCameras.length === 0) {
         camGrid.innerHTML = '<section class="card" style="grid-column: 1 / -1; text-align:center; padding:32px; color:var(--muted);">No classroom cameras added yet. Add up to 4–9 cameras above (e.g., D7, D8, D5, D6) and click <b>Start All</b>.</section>';
         return;
       }
 
-      savedCameras.forEach((cam) => {
+      visibleCameras.forEach((cam) => {
         const tile = document.createElement("div");
         tile.className = "cam-tile";
         tile.id = `tile-${cam.id}`;
@@ -2869,7 +2886,7 @@ __BASE_CSS__
     };
 
     document.getElementById("btnStartAll").onclick = () => {
-      savedCameras.forEach((cam) => startTile(cam.id));
+      getVisibleCameras().forEach((cam) => startTile(cam.id));
     };
 
     document.getElementById("btnStopAll").onclick = async () => {
@@ -2890,6 +2907,7 @@ __BASE_CSS__
     };
 
     layoutSelect.onchange = applyGridLayout;
+    showCountSelect.onchange = () => renderGrid(savedCameras);
 
     loadCameras();
     refreshState();
