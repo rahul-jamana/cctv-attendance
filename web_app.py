@@ -939,11 +939,13 @@ def _server_mjpeg_generator(
                     captured_embs.clear()
                     current_mode = "attendance"
             else:
-                if not first_attendance_done:
+                if not first_attendance_done and cam_id is None:
                     infer_busy.set()
                     _run_attendance_pass(frame.copy())
                     first_attendance_done = True
                 elif not infer_busy.is_set():
+                    first_attendance_done = True
+                    infer_busy.set()
                     infer_busy.set()
                     threading.Thread(
                         target=_run_attendance_pass,
