@@ -807,6 +807,38 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
                 self.assertEqual(len(state_res["live_detections"]), 1)
                 self.assertEqual(state_res["live_detections"][0]["name"], "Jitendra")
 
+    def test_multi_camera_grid_crud_and_masking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = web_app.AttendanceWebState(
+                embeddings_path=os.path.join(tmp, "embeddings.pkl"),
+                attendance_path=os.path.join(tmp, "attendance.csv"),
+                settings_path=os.path.join(tmp, "settings.json"),
+            )
+            with patch.object(web_app, "state", st):
+                client = TestClient(web_app.app)
+                multi_res = client.get("/multi")
+                self.assertEqual(multi_res.status_code, 200)
+                self.assertIn("Multi-Camera Classroom Grid", multi_res.text)
+                self.assertIn("Fullscreen", multi_res.text)
+
+                add_res = client.post(
+                    "/api/cameras",
+                    json={
+                        "name": "D7 - Room 101",
+                        "source": "rtsp://admin:Ayush#2026@192.168.1.64:554/Streaming/Channels/101",
+                    },
+                )
+                self.assertEqual(add_res.status_code, 200)
+                cams = add_res.json()["cameras"]
+                self.assertEqual(len(cams), 1)
+                self.assertEqual(cams[0]["name"], "D7 - Room 101")
+                self.assertNotIn("Ayush#2026", cams[0]["source"])
+                self.assertIn("***", cams[0]["source"])
+
+                del_res = client.delete(f"/api/cameras/{cams[0]['id']}")
+                self.assertEqual(del_res.status_code, 200)
+                self.assertEqual(del_res.json()["cameras"], [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

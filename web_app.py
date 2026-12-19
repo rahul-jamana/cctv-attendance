@@ -19,6 +19,7 @@ import csv
 import os
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from typing import Annotated
@@ -46,6 +47,13 @@ class SettingsPayload(BaseModel):
     camera_source: str | None = Field(default=None)
 
 
+class CameraCreatePayload(BaseModel):
+    """Payload for adding a classroom/zone camera to the multi-camera grid."""
+
+    name: str = Field(..., min_length=1, max_length=60)
+    source: str = Field(..., min_length=1)
+
+
 class AttendanceWebState:
     """Thread-safe shared state for the web attendance session."""
 
@@ -56,6 +64,7 @@ class AttendanceWebState:
         settings_path: str | None = None,
     ) -> None:
         self.lock = threading.Lock()
+        self.infer_lock = threading.Lock()
         self.face_app = None
         self.liveness_detector = None
         self.embeddings_path = embeddings_path
@@ -95,6 +104,22 @@ class AttendanceWebState:
         self.live_det_ts: float = 0.0
         self.server_cam_stop = threading.Event()
         self.server_cam_active = False
+        raw_cams = saved.get("cameras", [])
+        self.cameras: list[dict[str, str]] = (
+            [
+                {
+                    "id": str(c.get("id") or uuid.uuid4().hex[:8]),
+                    "name": str(c.get("name") or "Camera"),
+                    "source": str(core.parse_camera_source(str(c.get("source") or "0"))),
+                }
+                for c in raw_cams
+                if isinstance(c, dict) and str(c.get("source") or "").strip()
+            ]
+            if isinstance(raw_cams, list)
+            else []
+        )
+        self.multi_cam_stops: dict[str, threading.Event] = {}
+        self.multi_cam_counts: dict[str, dict[str, int]] = {}
 
     def persist_settings(self) -> None:
         """Save current settings to ``settings.json`` when configured."""
@@ -108,6 +133,7 @@ class AttendanceWebState:
                 "liveness_threshold": round(self.liveness_threshold, 2),
                 "det_size": self.det_size,
                 "camera_source": str(self.camera_source),
+                "cameras": self.cameras,
             },
             self.settings_path,
         )
@@ -220,6 +246,8 @@ async def lifespan(_app: FastAPI):
     state.get_liveness_detector()
     yield
     state.server_cam_stop.set()
+    for stop_ev in list(state.multi_cam_stops.values()):
+        stop_ev.set()
 
 
 app = FastAPI(title="Face Recognition Attendance Web App", lifespan=lifespan)
@@ -235,6 +263,107 @@ def index() -> HTMLResponse:
 def register_page() -> HTMLResponse:
     """Serve the dedicated face registration web UI."""
     return HTMLResponse(content=REGISTER_UI_HTML)
+
+
+@app.get("/multi", response_class=HTMLResponse)
+def multi_camera_page() -> HTMLResponse:
+    """Serve the Hikvision-style multi-camera grid monitoring UI."""
+    return HTMLResponse(content=MULTI_UI_HTML)
+
+
+def _serialized_cameras() -> list[dict[str, object]]:
+    with state.lock:
+        return [
+            {
+                "id": cam["id"],
+                "name": cam["name"],
+                "source": core.mask_stream_credentials(cam["source"]),
+                "active": (
+                    cam["id"] in state.multi_cam_stops
+                    and not state.multi_cam_stops[cam["id"]].is_set()
+                ),
+            }
+            for cam in state.cameras
+        ]
+
+
+@app.get("/api/cameras")
+def list_cameras() -> dict[str, object]:
+    """List saved classroom cameras for the multi-camera grid."""
+    return {"cameras": _serialized_cameras()}
+
+
+@app.post("/api/cameras")
+def add_camera(payload: CameraCreatePayload) -> dict[str, object]:
+    """Add a classroom camera to the multi-camera grid and persist it."""
+    clean_name = payload.name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Camera name cannot be empty.")
+    parsed_src = str(core.parse_camera_source(payload.source.strip()))
+    cam = {
+        "id": uuid.uuid4().hex[:8],
+        "name": clean_name,
+        "source": parsed_src,
+    }
+    with state.lock:
+        state.cameras.append(cam)
+        state.persist_settings()
+    return {"status": "added", "camera_id": cam["id"], "cameras": _serialized_cameras()}
+
+
+@app.delete("/api/cameras/{cam_id}")
+def delete_camera(cam_id: str) -> dict[str, object]:
+    """Stop and remove a classroom camera from the multi-camera grid."""
+    with state.lock:
+        stop_ev = state.multi_cam_stops.pop(cam_id, None)
+        if stop_ev is not None:
+            stop_ev.set()
+        state.multi_cam_counts.pop(cam_id, None)
+        before = len(state.cameras)
+        state.cameras = [c for c in state.cameras if c["id"] != cam_id]
+        if len(state.cameras) == before:
+            raise HTTPException(status_code=404, detail="Camera not found.")
+        state.persist_settings()
+    return {"status": "deleted", "cameras": _serialized_cameras()}
+
+
+@app.post("/api/multi_camera/stop/{cam_id}")
+def stop_multi_camera(cam_id: str) -> dict[str, object]:
+    """Stop one active camera stream in the multi-camera grid."""
+    with state.lock:
+        stop_ev = state.multi_cam_stops.get(cam_id)
+        if stop_ev is not None:
+            stop_ev.set()
+    return {"status": "stopped", "camera_id": cam_id}
+
+
+@app.post("/api/multi_camera/stop_all")
+def stop_all_multi_cameras() -> dict[str, object]:
+    """Stop all active camera streams in the multi-camera grid."""
+    with state.lock:
+        for stop_ev in state.multi_cam_stops.values():
+            stop_ev.set()
+    return {"status": "all_stopped"}
+
+
+@app.get("/api/multi_camera/stream/{cam_id}")
+def multi_camera_stream(cam_id: str) -> StreamingResponse:
+    """MJPEG live stream for one camera tile in the multi-camera grid."""
+    with state.lock:
+        cam = next((c for c in state.cameras if c["id"] == cam_id), None)
+    if cam is None:
+        raise HTTPException(status_code=404, detail="Camera not found.")
+    return StreamingResponse(
+        _server_mjpeg_generator(
+            mode="attendance",
+            enroll_name="",
+            target_frames=core.ENROLL_FRAME_COUNT,
+            source_override=cam["source"],
+            cam_id=cam["id"],
+            cam_name=cam["name"],
+        ),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+    )
 
 
 @app.get("/api/state")
@@ -568,30 +697,50 @@ def _server_mjpeg_generator(
     enroll_name: str,
     target_frames: int,
     source_override: str | None = None,
+    cam_id: str | None = None,
+    cam_name: str | None = None,
 ) -> Iterator[bytes]:
     """Stream annotated frames from Python's local webcam or RTSP CCTV stream."""
     face_app = state.get_face_app()
     liveness_detector = (
         state.get_liveness_detector() if state.liveness_enabled else None
     )
-    # Wait briefly if a prior stream is still releasing the camera handle.
-    for _ in range(30):
-        if not state.server_cam_active:
-            break
-        time.sleep(0.05)
-
-    state.server_cam_stop.clear()
-    state.server_cam_active = True
-    raw_source = (
-        core.merge_masked_camera_source(source_override, state.camera_source)
-        if source_override is not None and source_override.strip()
-        else state.camera_source
-    )
+    if cam_id is not None:
+        with state.lock:
+            prev_stop = state.multi_cam_stops.get(cam_id)
+            if prev_stop is not None:
+                prev_stop.set()
+            stop_ev = threading.Event()
+            state.multi_cam_stops[cam_id] = stop_ev
+            counts_store = state.multi_cam_counts.setdefault(cam_id, {})
+        raw_source = (
+            core.parse_camera_source(source_override)
+            if source_override is not None
+            else state.camera_source
+        )
+    else:
+        # Wait briefly if a prior stream is still releasing the camera handle.
+        for _ in range(30):
+            if not state.server_cam_active:
+                break
+            time.sleep(0.05)
+        state.server_cam_stop.clear()
+        state.server_cam_active = True
+        stop_ev = state.server_cam_stop
+        counts_store = state.consecutive_counts
+        raw_source = (
+            core.merge_masked_camera_source(source_override, state.camera_source)
+            if source_override is not None and source_override.strip()
+            else state.camera_source
+        )
 
     try:
         stream = core.ThreadedVideoStream(raw_source, opener=core._open_webcam)
     except RuntimeError as exc:
-        state.server_cam_active = False
+        if cam_id is None:
+            state.server_cam_active = False
+        else:
+            stop_ev.set()
         err_img = np.zeros((360, 640, 3), dtype=np.uint8)
         core._draw_label(err_img, str(exc)[:68], (20, 180), (0, 0, 255), 0.58)
         ok, buf = cv2.imencode(".jpg", err_img)
@@ -637,7 +786,7 @@ def _server_mjpeg_generator(
                     if liv_enabled
                     else None
                 )
-                counts_copy = dict(state.consecutive_counts)
+                counts_copy = dict(counts_store)
                 logged_copy = set(state.session_logged)
 
             if not db:
@@ -661,20 +810,21 @@ def _server_mjpeg_generator(
                 )
 
             new_spoofs: list[dict[str, object]] = []
-            dets, newly_marked = core.process_attendance_frame(
-                frame=infer_frame,
-                face_app=face_app,
-                db=db,
-                consecutive_counts=counts_copy,
-                session_logged=logged_copy,
-                threshold=threshold,
-                consecutive_required=req_streak,
-                attendance_path=att_path,
-                liveness_detector=live_det,
-                liveness_threshold=liv_thresh,
-                require_liveness=liv_enabled,
-                spoof_events=new_spoofs,
-            )
+            with state.infer_lock:
+                dets, newly_marked = core.process_attendance_frame(
+                    frame=infer_frame,
+                    face_app=face_app,
+                    db=db,
+                    consecutive_counts=counts_copy,
+                    session_logged=logged_copy,
+                    threshold=threshold,
+                    consecutive_required=req_streak,
+                    attendance_path=att_path,
+                    liveness_detector=live_det,
+                    liveness_threshold=liv_thresh,
+                    require_liveness=liv_enabled,
+                    spoof_events=new_spoofs,
+                )
             if scale_back != 1.0:
                 for det in dets:
                     x1, y1, x2, y2 = det["bbox"]  # type: ignore[misc]
@@ -685,10 +835,13 @@ def _server_mjpeg_generator(
                         int(y2 * scale_back),
                     )
             with state.lock:
-                state.consecutive_counts.clear()
-                state.consecutive_counts.update(counts_copy)
+                counts_store.clear()
+                counts_store.update(counts_copy)
                 state.session_logged.update(newly_marked)
                 _record_spoof_events(new_spoofs)
+                if cam_name:
+                    for d in dets:
+                        d["camera"] = cam_name
                 _record_live_detections(dets)
                 marked_now = len(state.session_logged)
 
@@ -702,7 +855,7 @@ def _server_mjpeg_generator(
             infer_busy.clear()
 
     try:
-        while not state.server_cam_stop.is_set():
+        while not stop_ev.is_set():
             ret, frame = stream.read(timeout=1.0)
             if not ret or frame is None:
                 time.sleep(0.02)
@@ -815,9 +968,13 @@ def _server_mjpeg_generator(
                     )
                 else:
                     hud_src = (
-                        "RTSP/CCTV"
-                        if core.is_network_stream(raw_source)
-                        else "Server Camera"
+                        cam_name
+                        if cam_name
+                        else (
+                            "RTSP/CCTV"
+                            if core.is_network_stream(raw_source)
+                            else "Server Camera"
+                        )
                     )
                     core.annotate_attendance_frame(
                         frame=frame,
@@ -846,7 +1003,10 @@ def _server_mjpeg_generator(
             time.sleep(0.03)
     finally:
         stream.release()
-        state.server_cam_active = False
+        if cam_id is None:
+            state.server_cam_active = False
+        else:
+            stop_ev.set()
 
 
 @app.get("/api/server_camera/stream")
@@ -1281,6 +1441,7 @@ __BASE_CSS__
 
     <nav class="nav-tabs">
       <a class="nav-tab active" href="/">Live Attendance</a>
+      <a class="nav-tab" href="/multi">Multi-Camera Grid</a>
       <a class="nav-tab" href="/register">+ Register Face</a>
     </nav>
 
@@ -1939,6 +2100,7 @@ __BASE_CSS__
 
     <nav class="nav-tabs">
       <a class="nav-tab" href="/">Live Attendance</a>
+      <a class="nav-tab" href="/multi">Multi-Camera Grid</a>
       <a class="nav-tab active" href="/register">+ Register Face</a>
     </nav>
 
@@ -2332,6 +2494,406 @@ __BASE_CSS__
     };
 
     refreshState();
+  </script>
+</body>
+</html>
+""".replace("__BASE_CSS__", BASE_CSS)
+
+
+MULTI_UI_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Multi-Camera Classroom Grid - Face Attendance</title>
+  <style>
+__BASE_CSS__
+    .multi-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 14px;
+    }
+    .multi-toolbar input {
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #090e1a;
+      color: var(--text);
+      font-size: 0.9rem;
+    }
+    .cam-grid {
+      display: grid;
+      gap: 14px;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .cam-grid.cols-1 { grid-template-columns: 1fr; }
+    .cam-grid.cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .cam-grid.cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    @media (max-width: 900px) {
+      .cam-grid.cols-2, .cam-grid.cols-3 { grid-template-columns: 1fr; }
+    }
+    .cam-tile {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .cam-tile:fullscreen {
+      border-radius: 0;
+      background: #000;
+      width: 100vw;
+      height: 100vh;
+    }
+    .cam-tile:fullscreen .cam-video-wrap {
+      flex: 1;
+      aspect-ratio: auto;
+      height: calc(100vh - 46px);
+    }
+    .cam-tile-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 12px;
+      background: #0b1220;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.86rem;
+    }
+    .cam-tile-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: #64748b;
+      flex-shrink: 0;
+    }
+    .dot.live { background: var(--green); box-shadow: 0 0 8px rgba(34, 197, 94, 0.8); }
+    .cam-tile-actions {
+      display: flex;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .cam-tile-actions button {
+      padding: 4px 9px;
+      font-size: 0.78rem;
+      border-radius: 6px;
+    }
+    .cam-video-wrap {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #050811;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .cam-video-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: none;
+    }
+    .cam-empty {
+      color: var(--muted);
+      font-size: 0.84rem;
+      text-align: center;
+      padding: 16px;
+    }
+    .live-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 10px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Multi-Camera Classroom Grid</h1>
+        <div class="subtitle">Monitor multiple classroom CCTV cameras at once · Double-click or click ⛶ for Fullscreen</div>
+      </div>
+      <div class="pills">
+        <span class="pill accent" id="modelPill">Model: buffalo_sc</span>
+        <span class="pill" id="enrolledPill">Enrolled: 0</span>
+        <span class="pill green" id="markedPill">Marked: 0</span>
+        <span class="pill red" id="spoofPill">Spoofs Blocked: 0</span>
+      </div>
+    </header>
+
+    <nav class="nav-tabs">
+      <a class="nav-tab" href="/">Live Attendance</a>
+      <a class="nav-tab active" href="/multi">Multi-Camera Grid</a>
+      <a class="nav-tab" href="/register">+ Register Face</a>
+    </nav>
+
+    <section class="card" style="margin-bottom: 14px;">
+      <div class="multi-toolbar">
+        <input type="text" id="camNameInput" placeholder="Classroom name (e.g., D7 - Room 101)" style="width: 220px;" />
+        <input type="text" id="camSourceInput" placeholder="rtsp://admin:Pass%23123@192.168.1.64:554/Streaming/Channels/101" style="flex: 1; min-width: 260px;" />
+        <button class="btn-primary" id="btnAddCam" type="button">+ Add Camera</button>
+        <select id="layoutSelect" style="padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border); background: #090e1a; color: var(--text);">
+          <option value="auto" selected>Auto Grid</option>
+          <option value="1">1×1 Single</option>
+          <option value="2">2×2 (4 Screens)</option>
+          <option value="3">3×3 (9 Screens)</option>
+        </select>
+        <button class="btn-green" id="btnStartAll" type="button">Start All</button>
+        <button class="btn-danger" id="btnStopAll" type="button">Stop All</button>
+      </div>
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <span style="font-size:0.84rem; color:var(--muted);">Live Scanned Now:</span>
+        <div class="live-strip" id="multiLiveStrip" style="margin-top:0;">
+          <span class="empty-note">Waiting for faces...</span>
+        </div>
+      </div>
+    </section>
+
+    <div class="cam-grid cols-2" id="camGrid"></div>
+  </div>
+
+  <script>
+    const camGrid = document.getElementById("camGrid");
+    const camNameInput = document.getElementById("camNameInput");
+    const camSourceInput = document.getElementById("camSourceInput");
+    const layoutSelect = document.getElementById("layoutSelect");
+    let savedCameras = [];
+    const runningSet = new Set();
+
+    function applyGridLayout() {
+      const val = layoutSelect.value;
+      camGrid.classList.remove("cols-1", "cols-2", "cols-3");
+      if (val === "1") {
+        camGrid.classList.add("cols-1");
+      } else if (val === "2") {
+        camGrid.classList.add("cols-2");
+      } else if (val === "3") {
+        camGrid.classList.add("cols-3");
+      } else {
+        const n = savedCameras.length;
+        camGrid.classList.add(n <= 1 ? "cols-1" : n <= 4 ? "cols-2" : "cols-3");
+      }
+    }
+
+    function toggleTileFullscreen(tile) {
+      if (document.fullscreenElement === tile) {
+        document.exitFullscreen().catch(() => {});
+      } else if (tile.requestFullscreen) {
+        tile.requestFullscreen().catch(() => {});
+      }
+    }
+
+    function startTile(camId) {
+      const tile = document.getElementById(`tile-${camId}`);
+      if (!tile) return;
+      const img = tile.querySelector("img");
+      const empty = tile.querySelector(".cam-empty");
+      const dot = tile.querySelector(".dot");
+      img.src = `/api/multi_camera/stream/${encodeURIComponent(camId)}?ts=${Date.now()}`;
+      img.style.display = "block";
+      if (empty) empty.style.display = "none";
+      if (dot) dot.classList.add("live");
+      runningSet.add(camId);
+    }
+
+    async function stopTile(camId) {
+      runningSet.delete(camId);
+      const tile = document.getElementById(`tile-${camId}`);
+      if (tile) {
+        const img = tile.querySelector("img");
+        const empty = tile.querySelector(".cam-empty");
+        const dot = tile.querySelector(".dot");
+        img.src = "";
+        img.style.display = "none";
+        if (empty) empty.style.display = "block";
+        if (dot) dot.classList.remove("live");
+      }
+      await fetch(`/api/multi_camera/stop/${encodeURIComponent(camId)}`, { method: "POST" });
+    }
+
+    function renderGrid(cameras) {
+      savedCameras = cameras || [];
+      applyGridLayout();
+      camGrid.innerHTML = "";
+      if (savedCameras.length === 0) {
+        camGrid.innerHTML = '<section class="card" style="grid-column: 1 / -1; text-align:center; padding:32px; color:var(--muted);">No classroom cameras added yet. Add up to 4–9 cameras above (e.g., D7, D8, D5, D6) and click <b>Start All</b>.</section>';
+        return;
+      }
+
+      savedCameras.forEach((cam) => {
+        const tile = document.createElement("div");
+        tile.className = "cam-tile";
+        tile.id = `tile-${cam.id}`;
+
+        const head = document.createElement("div");
+        head.className = "cam-tile-head";
+
+        const title = document.createElement("div");
+        title.className = "cam-tile-title";
+        const dot = document.createElement("span");
+        dot.className = "dot" + (runningSet.has(cam.id) ? " live" : "");
+        const nameSpan = document.createElement("span");
+        nameSpan.textContent = cam.name;
+        nameSpan.title = cam.source;
+        title.appendChild(dot);
+        title.appendChild(nameSpan);
+
+        const actions = document.createElement("div");
+        actions.className = "cam-tile-actions";
+
+        const btnStart = document.createElement("button");
+        btnStart.className = "btn-green";
+        btnStart.textContent = "Start";
+        btnStart.onclick = () => startTile(cam.id);
+
+        const btnStop = document.createElement("button");
+        btnStop.textContent = "Stop";
+        btnStop.onclick = () => stopTile(cam.id);
+
+        const btnFs = document.createElement("button");
+        btnFs.className = "btn-primary";
+        btnFs.textContent = "⛶ Fullscreen";
+        btnFs.onclick = () => toggleTileFullscreen(tile);
+
+        const btnDel = document.createElement("button");
+        btnDel.className = "btn-danger";
+        btnDel.textContent = "×";
+        btnDel.title = "Remove camera";
+        btnDel.onclick = async () => {
+          runningSet.delete(cam.id);
+          const res = await fetch(`/api/cameras/${encodeURIComponent(cam.id)}`, { method: "DELETE" });
+          if (res.ok) {
+            const d = await res.json();
+            renderGrid(d.cameras || []);
+          }
+        };
+
+        actions.appendChild(btnStart);
+        actions.appendChild(btnStop);
+        actions.appendChild(btnFs);
+        actions.appendChild(btnDel);
+        head.appendChild(title);
+        head.appendChild(actions);
+
+        const wrap = document.createElement("div");
+        wrap.className = "cam-video-wrap";
+        wrap.ondblclick = () => toggleTileFullscreen(tile);
+
+        const empty = document.createElement("div");
+        empty.className = "cam-empty";
+        empty.innerHTML = `<strong>${cam.name}</strong><br><span style="font-size:0.75rem;">Click Start (or Start All) · Double-click for Fullscreen</span>`;
+
+        const img = document.createElement("img");
+        img.alt = cam.name;
+        if (runningSet.has(cam.id)) {
+          img.src = `/api/multi_camera/stream/${encodeURIComponent(cam.id)}?ts=${Date.now()}`;
+          img.style.display = "block";
+          empty.style.display = "none";
+        }
+
+        wrap.appendChild(empty);
+        wrap.appendChild(img);
+        tile.appendChild(head);
+        tile.appendChild(wrap);
+        camGrid.appendChild(tile);
+      });
+    }
+
+    async function loadCameras() {
+      const res = await fetch("/api/cameras");
+      if (res.ok) {
+        const d = await res.json();
+        renderGrid(d.cameras || []);
+      }
+    }
+
+    async function refreshState() {
+      const res = await fetch("/api/state");
+      if (!res.ok) return;
+      const data = await res.json();
+      document.getElementById("enrolledPill").textContent = `Enrolled: ${data.enrolled.length}`;
+      document.getElementById("markedPill").textContent = `Marked: ${data.session_logged.length}`;
+      document.getElementById("spoofPill").textContent = `Spoofs Blocked: ${data.spoof_blocked_count || 0}`;
+      if (data.device) {
+        document.getElementById("modelPill").textContent = `Model: ${data.model_pack} (${data.device} · ${data.det_size || 640}px)`;
+      }
+      const strip = document.getElementById("multiLiveStrip");
+      const dets = data.live_detections || [];
+      strip.innerHTML = "";
+      if (dets.length === 0) {
+        strip.innerHTML = '<span class="empty-note">Waiting for faces...</span>';
+      } else {
+        dets.forEach((d) => {
+          const badge = document.createElement("span");
+          badge.className = "profile-badge" + (d.marked ? " marked" : "");
+          if (d.spoof) badge.style.borderColor = "rgba(239,68,68,0.6)";
+          badge.textContent = d.spoof
+            ? `SPOOF: ${d.name}`
+            : d.marked
+            ? `${d.name} ✓`
+            : `${d.name} (${Math.round((d.score || 0) * 100)}%)`;
+          strip.appendChild(badge);
+        });
+      }
+    }
+
+    document.getElementById("btnAddCam").onclick = async () => {
+      const name = camNameInput.value.trim();
+      const source = camSourceInput.value.trim();
+      if (!name || !source) return;
+      const res = await fetch("/api/cameras", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, source }),
+      });
+      if (res.ok) {
+        camNameInput.value = "";
+        camSourceInput.value = "";
+        const d = await res.json();
+        renderGrid(d.cameras || []);
+      }
+    };
+
+    document.getElementById("btnStartAll").onclick = () => {
+      savedCameras.forEach((cam) => startTile(cam.id));
+    };
+
+    document.getElementById("btnStopAll").onclick = async () => {
+      savedCameras.forEach((cam) => {
+        runningSet.delete(cam.id);
+        const tile = document.getElementById(`tile-${cam.id}`);
+        if (tile) {
+          const img = tile.querySelector("img");
+          const empty = tile.querySelector(".cam-empty");
+          const dot = tile.querySelector(".dot");
+          img.src = "";
+          img.style.display = "none";
+          if (empty) empty.style.display = "block";
+          if (dot) dot.classList.remove("live");
+        }
+      });
+      await fetch("/api/multi_camera/stop_all", { method: "POST" });
+    };
+
+    layoutSelect.onchange = applyGridLayout;
+
+    loadCameras();
+    refreshState();
+    setInterval(refreshState, 1000);
   </script>
 </body>
 </html>
