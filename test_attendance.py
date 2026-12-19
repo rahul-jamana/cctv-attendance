@@ -773,6 +773,40 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
         self.assertIn('nonce="abc123"', hdr)
         self.assertIn('response="', hdr)
 
+    def test_live_detections_appear_in_api_state_and_html(self) -> None:
+        emb = _unit_vec(9)
+        fake_app = _FakeFaceApp(lambda _f: [_FakeFace([50, 50, 150, 170], emb)])
+        fake_live = _StubLivenessDetector(
+            lambda _f, _b, _t: {
+                "is_real": True,
+                "liveness_score": 0.95,
+                "spoof_type": "Real",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            emb_path = os.path.join(tmp, "embeddings.pkl")
+            core.save_embeddings({"Jitendra": emb}, emb_path)
+            st = web_app.AttendanceWebState(
+                embeddings_path=emb_path,
+                attendance_path=os.path.join(tmp, "attendance.csv"),
+                settings_path=os.path.join(tmp, "settings.json"),
+            )
+            st.face_app = fake_app
+            st.liveness_detector = fake_live
+            with patch.object(web_app, "state", st):
+                client = TestClient(web_app.app)
+                html = client.get("/").text
+                self.assertIn("Live Scanned Now", html)
+
+                res = client.post(
+                    "/api/attendance/frame",
+                    files={"file": ("f.jpg", _make_dummy_jpeg_bytes(), "image/jpeg")},
+                )
+                self.assertEqual(res.status_code, 200)
+                state_res = client.get("/api/state").json()
+                self.assertEqual(len(state_res["live_detections"]), 1)
+                self.assertEqual(state_res["live_detections"][0]["name"], "Jitendra")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -91,6 +91,8 @@ class AttendanceWebState:
         self.enroll_buffers: dict[str, list[np.ndarray]] = {}
         self.spoof_events: list[dict[str, object]] = []
         self.spoof_blocked_count = 0
+        self.live_detections: list[dict[str, object]] = []
+        self.live_det_ts: float = 0.0
         self.server_cam_stop = threading.Event()
         self.server_cam_active = False
 
@@ -165,6 +167,24 @@ def _record_spoof_events(events: list[dict[str, object]]) -> None:
         state.spoof_events = state.spoof_events[-50:]
 
 
+def _record_live_detections(detections: list[dict[str, object]]) -> None:
+    """Store latest frame detections for the side panel (caller holds ``state.lock``)."""
+    state.live_detections = [
+        {
+            "name": str(det.get("name", "Unknown")),
+            "score": float(det.get("score", 0.0)),
+            "streak": int(det.get("streak", 0)),
+            "marked": bool(det.get("marked", False)),
+            "is_real": bool(det.get("is_real", True)),
+            "spoof": bool(det.get("spoof", False)),
+            "liveness_score": float(det.get("liveness_score", 1.0)),
+            "spoof_type": str(det.get("spoof_type", "Real")),
+        }
+        for det in detections
+    ]
+    state.live_det_ts = time.monotonic()
+
+
 def _snapshot_state() -> dict[str, object]:
     """Return a JSON-serializable snapshot of enrolled DB and session log."""
     _, ctx_id = core.get_execution_providers()
@@ -185,6 +205,11 @@ def _snapshot_state() -> dict[str, object]:
             "recent_spoofs": list(reversed(state.spoof_events[-10:])),
             "model_pack": core.MODEL_PACK,
             "server_camera_active": state.server_cam_active,
+            "live_detections": (
+                list(state.live_detections)
+                if (time.monotonic() - state.live_det_ts) <= 2.5
+                else []
+            ),
         }
 
 
@@ -507,6 +532,7 @@ async def attendance_frame(
             spoof_events=new_spoofs,
         )
         _record_spoof_events(new_spoofs)
+        _record_live_detections(detections)
         serializable_dets = [
             {
                 "bbox": list(det["bbox"]),  # type: ignore[arg-type]
@@ -663,6 +689,7 @@ def _server_mjpeg_generator(
                 state.consecutive_counts.update(counts_copy)
                 state.session_logged.update(newly_marked)
                 _record_spoof_events(new_spoofs)
+                _record_live_detections(dets)
                 marked_now = len(state.session_logged)
 
             with det_lock:
@@ -1058,6 +1085,36 @@ BASE_CSS = """
       padding: 24px;
       max-width: 400px;
     }
+    .live-scan-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .live-scan-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #090e1a;
+      font-size: 0.88rem;
+    }
+    .live-scan-item.marked {
+      border-color: rgba(34, 197, 94, 0.55);
+      background: rgba(34, 197, 94, 0.12);
+    }
+    .live-scan-item.scanning {
+      border-color: rgba(59, 130, 246, 0.55);
+      background: rgba(59, 130, 246, 0.12);
+    }
+    .live-scan-item.spoof {
+      border-color: rgba(239, 68, 68, 0.55);
+      background: rgba(239, 68, 68, 0.12);
+    }
+    .live-scan-name { font-weight: 700; }
+    .live-scan-meta { color: var(--muted); font-size: 0.78rem; }
     .placeholder strong {
       display: block;
       color: var(--text);
@@ -1263,6 +1320,16 @@ __BASE_CSS__
       </section>
 
       <aside class="side-stack">
+        <section class="card">
+          <h2>
+            <span>Live Scanned Now</span>
+            <span class="empty-note" id="liveScanHint">Waiting for faces...</span>
+          </h2>
+          <div class="live-scan-list" id="liveScanList">
+            <span class="empty-note">No face in view yet.</span>
+          </div>
+        </section>
+
         <section class="card">
           <h2>Detection &amp; Anti-Spoof Settings</h2>
           <div class="toggle-row">
@@ -1474,6 +1541,52 @@ __BASE_CSS__
 
       renderAttendanceTable(data.attendance_rows);
       renderSpoofTable(data.recent_spoofs || []);
+      renderLiveScanned(data.live_detections || [], data.consecutive_required || 2);
+    }
+
+    function renderLiveScanned(dets, reqStreak) {
+      const listEl = document.getElementById("liveScanList");
+      const hintEl = document.getElementById("liveScanHint");
+      if (!listEl || !hintEl) return;
+      listEl.innerHTML = "";
+      if (!dets || dets.length === 0) {
+        hintEl.textContent = "Waiting for faces...";
+        listEl.innerHTML = '<span class="empty-note">No face in view yet.</span>';
+        return;
+      }
+      hintEl.textContent = `${dets.length} face${dets.length > 1 ? "s" : ""} in view`;
+      dets.forEach((d) => {
+        const item = document.createElement("div");
+        const isSpoof = Boolean(d.spoof);
+        const isKnown = d.name && !String(d.name).startsWith("Unknown");
+        const cls = isSpoof ? "spoof" : d.marked ? "marked" : isKnown ? "scanning" : "";
+        item.className = "live-scan-item" + (cls ? " " + cls : "");
+
+        const left = document.createElement("div");
+        left.className = "live-scan-name";
+        left.style.color = isSpoof ? "var(--red)" : d.marked ? "var(--green)" : isKnown ? "#93c5fd" : "var(--muted)";
+        left.textContent = isSpoof
+          ? `SPOOF: ${d.name}`
+          : d.marked
+          ? `${d.name} ✓`
+          : String(d.name || "Unknown");
+
+        const right = document.createElement("div");
+        right.className = "live-scan-meta";
+        if (isSpoof) {
+          right.textContent = `${d.spoof_type || "Spoof"} · Live ${Number(d.liveness_score || 0).toFixed(2)}`;
+        } else if (d.marked) {
+          right.textContent = `Marked Present · ${Math.round(Number(d.score || 0) * 100)}%`;
+        } else if (isKnown) {
+          right.textContent = `Scanning ${d.streak || 0}/${reqStreak} · ${Math.round(Number(d.score || 0) * 100)}%`;
+        } else {
+          right.textContent = `Unrecognized · ${Math.round(Number(d.score || 0) * 100)}%`;
+        }
+
+        item.appendChild(left);
+        item.appendChild(right);
+        listEl.appendChild(item);
+      });
     }
 
     function renderSpoofTable(rows) {
@@ -1645,7 +1758,9 @@ __BASE_CSS__
           const res = await fetch("/api/attendance/frame", { method: "POST", body: fd });
           const data = await res.json();
           drawDetections(data.detections, data.frame_width, data.frame_height, data.consecutive_required);
+          renderLiveScanned(data.detections || [], data.consecutive_required || 2);
           const spoofCount = (data.detections || []).filter((d) => d.spoof).length;
+      renderLiveScanned(data.detections || [], data.consecutive_required || 2);
           if (data.status === "empty_db") {
             setStatus(spoofCount > 0 ? "SPOOF / PROXY blocked! Also no faces registered yet." : "No faces registered yet — click '+ Register Face' above.");
           } else if (spoofCount > 0) {
@@ -1686,7 +1801,7 @@ __BASE_CSS__
       setStatus(mode === "enroll"
         ? `Python/CCTV camera enrolling '${name}' (15 live frames)...`
         : "Python/CCTV camera live — Anti-Spoof Attendance active.");
-      serverPollTimer = setInterval(refreshState, 1200);
+      serverPollTimer = setInterval(refreshState, 800);
     }
 
     btnBrowserCam.onclick = startBrowserCamera;
@@ -1723,6 +1838,7 @@ __BASE_CSS__
         drawDetections(data.detections, data.frame_width, data.frame_height, data.consecutive_required);
       }
       const spoofCount = (data.detections || []).filter((d) => d.spoof).length;
+      renderLiveScanned(data.detections || [], data.consecutive_required || 2);
       setStatus(
         spoofCount > 0
           ? `Photo analyzed: ${spoofCount} SPOOF / PROXY blocked out of ${data.detections.length} face(s)!`
@@ -2177,7 +2293,7 @@ __BASE_CSS__
       }
       serverImgEl.src = `/api/server_camera/stream?${qs.toString()}`;
       setStatus(`Python/CCTV camera registering '${name}' (15 live frames, anti-spoof active)...`);
-      serverPollTimer = setInterval(refreshState, 1200);
+      serverPollTimer = setInterval(refreshState, 800);
     };
 
     enrollPhotoInput.onchange = async (e) => {
