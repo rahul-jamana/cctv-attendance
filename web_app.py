@@ -20,6 +20,7 @@ import os
 import re
 import threading
 import time
+import traceback
 import uuid
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
@@ -71,7 +72,7 @@ class AttendanceWebState:
         attendance_path: str = core.ATTENDANCE_FILE,
         settings_path: str | None = None,
     ) -> None:
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.infer_lock = threading.Lock()
         self.face_app = None
         self.liveness_detector = None
@@ -429,11 +430,17 @@ def _run_teacher_attendance_worker(
                                 marked_list.append({"name": nm, "time": now_str})
                                 seen.add(nm)
             time.sleep(0.2)
+    except Exception as exc:  # noqa: BLE001
+        traceback.print_exc()
+        with state.lock:
+            sess = state.teacher_sessions.get(cam_id)
+            if sess is not None and sess.get("stop_event") is stop_event:
+                sess["error"] = f"{type(exc).__name__}: {exc}"
     finally:
         stream.release()
         with state.lock:
             sess = state.teacher_sessions.get(cam_id)
-            if sess is not None:
+            if sess is not None and sess.get("stop_event") is stop_event:
                 sess["active"] = False
 
 
@@ -624,7 +631,7 @@ def reboot_camera() -> dict[str, str]:
         return {"status": "ok", "message": msg}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=f"Reboot failed: {exc}") from exc
 
 
@@ -3473,12 +3480,17 @@ __BASE_CSS__
     btnStartClass.onclick = async () => {
       const cam_id = roomSelect.value;
       if (!cam_id) return;
-      const res = await fetch("/api/teacher/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cam_id, duration_seconds: 300 }),
-      });
-      if (res.ok) renderTeacherState(await res.json());
+      btnStartClass.disabled = true;
+      try {
+        const res = await fetch("/api/teacher/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ cam_id, duration_seconds: 300 }),
+        });
+        if (res.ok) renderTeacherState(await res.json());
+      } finally {
+        btnStartClass.disabled = false;
+      }
     };
 
     btnStopClass.onclick = async () => {
