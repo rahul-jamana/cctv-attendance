@@ -985,14 +985,16 @@ def _server_mjpeg_generator(
                         hud_hint=hud_src,
                     )
 
+            disp_max_w = 640 if cam_id else 960
+            jpeg_quality = 62 if cam_id else 70
             display_frame = frame
-            if frame.shape[1] > 960:
-                scale = 960.0 / float(frame.shape[1])
+            if frame.shape[1] > disp_max_w:
+                scale = float(disp_max_w) / float(frame.shape[1])
                 display_frame = cv2.resize(
-                    frame, (960, max(1, int(frame.shape[0] * scale)))
+                    frame, (disp_max_w, max(1, int(frame.shape[0] * scale)))
                 )
             ok, encoded = cv2.imencode(
-                ".jpg", display_frame, [cv2.IMWRITE_JPEG_QUALITY, 75]
+                ".jpg", display_frame, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality]
             )
             if ok:
                 yield (
@@ -1000,7 +1002,7 @@ def _server_mjpeg_generator(
                     + encoded.tobytes()
                     + b"\r\n"
                 )
-            time.sleep(0.03)
+            time.sleep(0.06 if cam_id else 0.035)
     finally:
         stream.release()
         if cam_id is None:

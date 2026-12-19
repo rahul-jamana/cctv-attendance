@@ -844,7 +844,7 @@ def _open_webcam(source: int | str = WEBCAM_INDEX) -> cv2.VideoCapture | HttpSna
         # Force TCP + low-delay FFmpeg options to minimize RTSP buffering lag.
         os.environ.setdefault(
             "OPENCV_FFMPEG_CAPTURE_OPTIONS",
-            "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|stimeout;5000000",
+            "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;0|reorder_queue_size;0|stimeout;5000000",
         )
         cap = cv2.VideoCapture(parsed, cv2.CAP_FFMPEG)
     else:
