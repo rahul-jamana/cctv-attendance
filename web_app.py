@@ -631,7 +631,7 @@ def reboot_camera() -> dict[str, str]:
         return {"status": "ok", "message": msg}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Reboot failed: {exc}") from exc
 
 
