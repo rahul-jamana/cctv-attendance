@@ -869,6 +869,94 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
                 stop_res = client.post("/api/teacher/stop", json={"cam_id": "c8"})
                 self.assertEqual(stop_res.status_code, 200)
 
+    def test_student_multi_angle_registration_directory_photo_export_and_verify(
+        self,
+    ) -> None:
+        emb = _unit_vec(12)
+        fake_app = _FakeFaceApp(lambda _f: [_FakeFace([60, 40, 200, 220], emb)])
+        fake_live = _StubLivenessDetector(
+            lambda _f, _b, _t: {
+                "is_real": True,
+                "liveness_score": 0.94,
+                "spoof_type": "Real",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            st = web_app.AttendanceWebState(
+                embeddings_path=os.path.join(tmp, "embeddings.pkl"),
+                attendance_path=os.path.join(tmp, "attendance.csv"),
+                settings_path=os.path.join(tmp, "settings.json"),
+            )
+            st.face_app = fake_app
+            st.liveness_detector = fake_live
+            st.consecutive_required = 1
+            with patch.object(web_app, "state", st):
+                client = TestClient(web_app.app)
+                dir_page = client.get("/students")
+                self.assertEqual(dir_page.status_code, 200)
+                self.assertIn("Students Directory", dir_page.text)
+
+                reg_page = client.get("/register")
+                self.assertEqual(reg_page.status_code, 200)
+                self.assertIn("enrollRoll", reg_page.text)
+                self.assertIn("enrollBranch", reg_page.text)
+                self.assertIn("enrollCourse", reg_page.text)
+
+                # 4-angle registration (4 frames in test)
+                for idx in range(4):
+                    res = client.post(
+                        "/api/enroll/frame",
+                        data={
+                            "name": "Priya Das",
+                            "target_frames": "4",
+                            "reset": "true" if idx == 0 else "false",
+                            "check_liveness": "true",
+                            "roll_number": "22CSE101",
+                            "dob": "2004-05-14",
+                            "hostel_name": "Hostel B",
+                            "branch": "CSE",
+                            "course": "B.Tech",
+                        },
+                        files={"file": ("f.jpg", _make_dummy_jpeg_bytes(), "image/jpeg")},
+                    )
+                    self.assertEqual(res.status_code, 200)
+                    payload = res.json()
+                self.assertEqual(payload["status"], "complete")
+
+                # Directory JSON + Photo + CSV Export
+                slist = client.get("/api/students").json()
+                self.assertEqual(slist["summary"]["total"], 1)
+                self.assertEqual(slist["summary"]["branches"], ["CSE"])
+                self.assertEqual(slist["summary"]["courses"], ["B.Tech"])
+                self.assertEqual(slist["summary"]["hostels"], ["Hostel B"])
+                student = slist["students"][0]
+                self.assertEqual(student["roll_number"], "22CSE101")
+                self.assertTrue(student["has_photo"])
+
+                photo_res = client.get("/api/students/Priya%20Das/photo")
+                self.assertEqual(photo_res.status_code, 200)
+                self.assertEqual(photo_res.headers["content-type"], "image/jpeg")
+
+                csv_res = client.get("/api/students/export")
+                self.assertEqual(csv_res.status_code, 200)
+                self.assertIn("22CSE101", csv_res.text)
+                self.assertIn("Hostel B", csv_res.text)
+
+                # Classroom attendance verification against enrolled template
+                att_res = client.post(
+                    "/api/attendance/frame",
+                    files={"file": ("c.jpg", _make_dummy_jpeg_bytes(), "image/jpeg")},
+                ).json()
+                self.assertEqual(att_res["newly_marked"], ["Priya Das"])
+
+                # Delete cleans up embedding, metadata, and portrait photo
+                del_res = client.delete("/api/enrolled/Priya%20Das")
+                self.assertEqual(del_res.status_code, 200)
+                self.assertEqual(client.get("/api/students").json()["students"], [])
+                self.assertEqual(
+                    client.get("/api/students/Priya%20Das/photo").status_code, 404
+                )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -58,6 +58,8 @@ from insightface.app import FaceAnalysis
 EMBEDDINGS_FILE = "embeddings.pkl"
 ATTENDANCE_FILE = "attendance.csv"
 SETTINGS_FILE = "settings.json"
+STUDENTS_DB_FILE = "students_db.json"
+STUDENT_FACES_DIR = "student_faces"
 
 # InsightFace's lightweight model pack (~30 MB): combines SCRFD face detection
 # (det_500m) and MobileFaceNet ArcFace 512-D recognition (w600k_mbf) for CPU.
@@ -555,6 +557,68 @@ def save_settings(
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(settings, f, indent=2)
     os.replace(tmp_path, filepath)
+
+
+def safe_student_slug(student_key: str) -> str:
+    """Return a filesystem-safe filename stem for a student key."""
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", student_key.strip()).strip("_")
+    digest = hashlib.md5(student_key.encode()).hexdigest()[:8]
+    return f"{slug or 'student'}_{digest}"
+
+
+def load_students_db(filepath: str = STUDENTS_DB_FILE) -> dict[str, dict[str, object]]:
+    """Load student metadata records keyed by enrolled profile name."""
+    if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
+        return {}
+    try:
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_students_db(
+    db: dict[str, dict[str, object]],
+    filepath: str = STUDENTS_DB_FILE,
+) -> None:
+    """Persist student metadata records atomically to ``students_db.json``."""
+    parent = os.path.dirname(filepath)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{filepath}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(db, f, indent=2)
+    os.replace(tmp_path, filepath)
+
+
+def save_student_face_image(
+    student_key: str,
+    frame: np.ndarray,
+    bbox: tuple[int, int, int, int] | list[int] | None = None,
+    faces_dir: str = STUDENT_FACES_DIR,
+) -> str:
+    """Crop a portrait around ``bbox`` and save it under ``faces_dir``."""
+    os.makedirs(faces_dir, exist_ok=True)
+    h, w = frame.shape[:2]
+    crop = frame
+    if bbox is not None and len(bbox) == 4:
+        x1, y1, x2, y2 = (int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3]))
+        bw = max(1, x2 - x1)
+        bh = max(1, y2 - y1)
+        pad_x = int(bw * 0.35)
+        pad_top = int(bh * 0.45)
+        pad_bot = int(bh * 0.35)
+        cx1 = max(0, x1 - pad_x)
+        cy1 = max(0, y1 - pad_top)
+        cx2 = min(w, x2 + pad_x)
+        cy2 = min(h, y2 + pad_bot)
+        if cx2 > cx1 and cy2 > cy1:
+            crop = frame[cy1:cy2, cx1:cx2]
+    filename = f"{safe_student_slug(student_key)}.jpg"
+    dest = os.path.join(faces_dir, filename)
+    cv2.imwrite(dest, crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    return filename
 
 
 def get_execution_providers() -> tuple[list[str], int]:

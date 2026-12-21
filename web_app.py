@@ -16,6 +16,7 @@ Then open http://127.0.0.1:8000 in your browser.
 from __future__ import annotations
 
 import csv
+import io
 import os
 import re
 import threading
@@ -30,7 +31,12 @@ import cv2
 import numpy as np
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import (
+    HTMLResponse,
+    PlainTextResponse,
+    Response,
+    StreamingResponse,
+)
 from pydantic import BaseModel, Field
 
 import attendance_system as core
@@ -72,6 +78,7 @@ class AttendanceWebState:
         attendance_path: str = core.ATTENDANCE_FILE,
         settings_path: str | None = None,
     ) -> None:
+        self.lock = threading.Lock()
         self.lock = threading.RLock()
         self.infer_lock = threading.Lock()
         self.face_app = None
@@ -84,6 +91,13 @@ class AttendanceWebState:
             self.settings_path = core.SETTINGS_FILE
         else:
             self.settings_path = None
+        if embeddings_path == core.EMBEDDINGS_FILE:
+            self.students_db_path = core.STUDENTS_DB_FILE
+            self.student_faces_dir = core.STUDENT_FACES_DIR
+        else:
+            base_dir = os.path.dirname(embeddings_path) or "."
+            self.students_db_path = os.path.join(base_dir, "students_db.json")
+            self.student_faces_dir = os.path.join(base_dir, "student_faces")
 
         saved = core.load_settings(self.settings_path) if self.settings_path else {}
         self.threshold = float(saved.get("threshold", core.SIMILARITY_THRESHOLD))
@@ -107,6 +121,7 @@ class AttendanceWebState:
         self.session_logged: set[str] = set()
         self.consecutive_counts: dict[str, int] = {}
         self.enroll_buffers: dict[str, list[np.ndarray]] = {}
+        self.enroll_best_frames: dict[str, tuple[float, np.ndarray, list[int]]] = {}
         self.spoof_events: list[dict[str, object]] = []
         self.spoof_blocked_count = 0
         self.live_detections: list[dict[str, object]] = []
@@ -289,6 +304,171 @@ def multi_camera_page() -> HTMLResponse:
 def teacher_dashboard_page() -> HTMLResponse:
     """Serve the simplified Teacher Attendance Dashboard (no CCTV video)."""
     return HTMLResponse(content=TEACHER_UI_HTML)
+
+
+@app.get("/students", response_class=HTMLResponse)
+def students_directory_page() -> HTMLResponse:
+    """Serve the Student Profiles & Face Directory Dashboard."""
+    return HTMLResponse(content=STUDENTS_UI_HTML)
+
+
+def _delete_student_metadata(clean_name: str) -> None:
+    """Remove student metadata and face photo (caller holds ``state.lock``)."""
+    sdb = core.load_students_db(state.students_db_path)
+    rec = sdb.pop(clean_name, None)
+    if rec is not None:
+        core.save_students_db(sdb, state.students_db_path)
+        photo_file = str(rec.get("photo_file") or "").strip()
+        if photo_file:
+            p = os.path.join(state.student_faces_dir, os.path.basename(photo_file))
+            if os.path.exists(p):
+                os.remove(p)
+
+
+def _upsert_student_record(
+    clean_name: str,
+    roll_number: str,
+    dob: str,
+    hostel_name: str,
+    branch: str,
+    course: str,
+    angles_captured: str,
+    frame: np.ndarray,
+    bbox: list[int] | None,
+) -> dict[str, object]:
+    """Save student portrait and metadata (caller holds ``state.lock``)."""
+    photo_file = core.save_student_face_image(
+        clean_name, frame, bbox=bbox, faces_dir=state.student_faces_dir
+    )
+    sdb = core.load_students_db(state.students_db_path)
+    prev = sdb.get(clean_name, {})
+    record: dict[str, object] = {
+        "id": clean_name,
+        "name": clean_name,
+        "roll_number": roll_number.strip() or str(prev.get("roll_number") or ""),
+        "dob": dob.strip() or str(prev.get("dob") or ""),
+        "hostel_name": hostel_name.strip() or str(prev.get("hostel_name") or ""),
+        "branch": branch.strip() or str(prev.get("branch") or ""),
+        "course": course.strip() or str(prev.get("course") or ""),
+        "angles_captured": angles_captured.strip()
+        or str(prev.get("angles_captured") or "Multi-Angle"),
+        "photo_file": photo_file,
+        "registered_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    sdb[clean_name] = record
+    core.save_students_db(sdb, state.students_db_path)
+    return record
+
+
+def _list_merged_students() -> list[dict[str, object]]:
+    with state.lock:
+        emb_db = core.load_embeddings(state.embeddings_path)
+        sdb = core.load_students_db(state.students_db_path)
+        all_keys = sorted(set(emb_db.keys()) | set(sdb.keys()))
+        students: list[dict[str, object]] = []
+        for key in all_keys:
+            rec = sdb.get(key, {})
+            photo_file = str(rec.get("photo_file") or "")
+            has_photo = bool(
+                photo_file
+                and os.path.exists(
+                    os.path.join(state.student_faces_dir, os.path.basename(photo_file))
+                )
+            )
+            students.append(
+                {
+                    "id": key,
+                    "name": str(rec.get("name") or key),
+                    "roll_number": str(rec.get("roll_number") or "—"),
+                    "dob": str(rec.get("dob") or "—"),
+                    "hostel_name": str(rec.get("hostel_name") or "—"),
+                    "branch": str(rec.get("branch") or "—"),
+                    "course": str(rec.get("course") or "—"),
+                    "angles_captured": str(rec.get("angles_captured") or "Standard"),
+                    "registered_at": str(rec.get("registered_at") or "—"),
+                    "has_photo": has_photo,
+                    "has_embedding": key in emb_db,
+                }
+            )
+        return students
+
+
+@app.get("/api/students")
+def list_students() -> dict[str, object]:
+    """Return all registered students, metadata, and directory summary counts."""
+    students = _list_merged_students()
+    branches = sorted({str(s["branch"]) for s in students if s["branch"] != "—"})
+    courses = sorted({str(s["course"]) for s in students if s["course"] != "—"})
+    hostels = sorted(
+        {str(s["hostel_name"]) for s in students if s["hostel_name"] != "—"}
+    )
+    return {
+        "students": students,
+        "summary": {
+            "total": len(students),
+            "branches": branches,
+            "courses": courses,
+            "hostels": hostels,
+        },
+    }
+
+
+@app.get("/api/students/export")
+def export_students_csv() -> PlainTextResponse:
+    """Export student directory metadata to ``students.csv``."""
+    students = _list_merged_students()
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "Name",
+            "Roll Number",
+            "Date of Birth",
+            "Hostel",
+            "Branch",
+            "Course",
+            "Angles",
+            "Registered At",
+        ]
+    )
+    for s in students:
+        writer.writerow(
+            [
+                s["name"],
+                s["roll_number"],
+                s["dob"],
+                s["hostel_name"],
+                s["branch"],
+                s["course"],
+                s["angles_captured"],
+                s["registered_at"],
+            ]
+        )
+    return PlainTextResponse(
+        content=buf.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="students.csv"'},
+    )
+
+
+@app.get("/api/students/{student_id}/photo")
+def get_student_photo(student_id: str) -> Response:
+    """Serve the stored face portrait JPEG for ``student_id``."""
+    with state.lock:
+        sdb = core.load_students_db(state.students_db_path)
+        rec = sdb.get(student_id, {})
+        photo_file = str(rec.get("photo_file") or "")
+        if not photo_file:
+            candidate = f"{core.safe_student_slug(student_id)}.jpg"
+            photo_path = os.path.join(state.student_faces_dir, candidate)
+        else:
+            photo_path = os.path.join(
+                state.student_faces_dir, os.path.basename(photo_file)
+            )
+    if not os.path.exists(photo_path):
+        raise HTTPException(status_code=404, detail="Student photo not found.")
+    with open(photo_path, "rb") as f:
+        return Response(content=f.read(), media_type="image/jpeg")
 
 
 def _classroom_label(cam_name: str, index: int) -> str:
@@ -662,6 +842,7 @@ def delete_enrolled(name: str) -> dict[str, object]:
         core.save_embeddings(db, state.embeddings_path)
         state.consecutive_counts.pop(clean_name, None)
         state.session_logged.discard(clean_name)
+        _delete_student_metadata(clean_name)
     return _snapshot_state()
 
 
@@ -692,9 +873,15 @@ def cancel_enrollment() -> dict[str, str]:
 async def enroll_frame(
     name: Annotated[str, Form()],
     file: Annotated[UploadFile, File()],
-    target_frames: Annotated[int, Form()] = core.ENROLL_FRAME_COUNT,
+    target_frames: Annotated[int, Form()] = 12,
     reset: Annotated[bool, Form()] = False,
     check_liveness: Annotated[bool, Form()] = True,
+    roll_number: Annotated[str, Form()] = "",
+    dob: Annotated[str, Form()] = "",
+    hostel_name: Annotated[str, Form()] = "",
+    branch: Annotated[str, Form()] = "",
+    course: Annotated[str, Form()] = "",
+    angles_captured: Annotated[str, Form()] = "4 Angles (Front/Left/Right/Down)",
 ) -> dict[str, object]:
     """Process one enrollment frame for ``name`` and save when complete."""
     clean_name = name.strip()
@@ -714,6 +901,7 @@ async def enroll_frame(
     with state.lock:
         if reset:
             state.enroll_buffers[clean_name] = []
+            state.enroll_best_frames.pop(clean_name, None)
 
         buf = state.enroll_buffers.setdefault(clean_name, [])
         faces = face_app.get(frame)
@@ -765,6 +953,10 @@ async def enroll_frame(
         emb = core._extract_embedding(largest_face)
         if emb is not None:
             buf.append(emb)
+            area = float((bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
+            prev_best = state.enroll_best_frames.get(clean_name)
+            if prev_best is None or area > prev_best[0]:
+                state.enroll_best_frames[clean_name] = (area, frame.copy(), bbox)
 
         captured = len(buf)
         if captured < target_frames:
@@ -780,6 +972,7 @@ async def enroll_frame(
 
         template = core.average_normalized_embedding(buf)
         state.enroll_buffers.pop(clean_name, None)
+        best_entry = state.enroll_best_frames.pop(clean_name, None)
         if template is None:
             raise HTTPException(
                 status_code=422, detail="Failed to compute face embedding."
@@ -788,6 +981,22 @@ async def enroll_frame(
         db = core.load_embeddings(state.embeddings_path)
         db[clean_name] = template
         core.save_embeddings(db, state.embeddings_path)
+
+        best_frame = best_entry[1] if best_entry is not None else frame
+        best_bbox = best_entry[2] if best_entry is not None else bbox
+        student_rec = _upsert_student_record(
+            clean_name=clean_name,
+            roll_number=roll_number,
+            dob=dob,
+            hostel_name=hostel_name,
+            branch=branch,
+            course=course,
+            angles_captured=angles_captured
+            if target_frames >= 8
+            else "Single Photo",
+            frame=best_frame,
+            bbox=best_bbox,
+        )
 
         return {
             "status": "complete",
@@ -798,6 +1007,7 @@ async def enroll_frame(
             "frame_height": height,
             "bbox": bbox,
             "enrolled": sorted(db.keys()),
+            "student": student_rec,
         }
 
 
@@ -1674,6 +1884,7 @@ __BASE_CSS__
       <a class="nav-tab active" href="/">Live Attendance</a>
       <a class="nav-tab" href="/multi">Multi-Camera Grid</a>
       <a class="nav-tab" href="/teacher-dashboard">Teacher Dashboard</a>
+      <a class="nav-tab" href="/students">Students Directory</a>
       <a class="nav-tab" href="/register">+ Register Face</a>
     </nav>
 
@@ -2334,23 +2545,53 @@ __BASE_CSS__
       <a class="nav-tab" href="/">Live Attendance</a>
       <a class="nav-tab" href="/multi">Multi-Camera Grid</a>
       <a class="nav-tab" href="/teacher-dashboard">Teacher Dashboard</a>
+      <a class="nav-tab" href="/students">Students Directory</a>
       <a class="nav-tab active" href="/register">+ Register Face</a>
     </nav>
 
     <div class="layout">
       <section class="card">
         <h2>
-          <span>Register New Person</span>
-          <span class="empty-note">Saved to embeddings.pkl</span>
+          <span>Student Registration &amp; 4-Angle Face Capture</span>
+          <span class="empty-note">Saved to students_db.json &amp; embeddings.pkl</span>
         </h2>
 
-        <div class="enroll-row">
-          <input type="text" id="enrollName" placeholder="Enter person's full name (e.g., Alice)" />
+        <div class="enroll-row" style="display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:10px; margin-bottom:12px;">
+          <input type="text" id="enrollName" placeholder="Full Name * (e.g., Rahul Jamana)" />
+          <input type="text" id="enrollRoll" placeholder="Roll Number (e.g., 21CSE045)" />
+          <input type="date" id="enrollDob" title="Date of Birth" />
+          <input type="text" id="enrollHostel" placeholder="Hostel Name (e.g., Hostel A / Day Scholar)" />
+          <select id="enrollBranch" style="padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:#090e1a; color:var(--text);">
+            <option value="">Select Branch</option>
+            <option value="CSE">CSE</option>
+            <option value="AI & ML">AI &amp; ML</option>
+            <option value="IT">IT</option>
+            <option value="ECE">ECE</option>
+            <option value="EEE">EEE</option>
+            <option value="Mechanical">Mechanical</option>
+            <option value="Civil">Civil</option>
+            <option value="Other">Other</option>
+          </select>
+          <select id="enrollCourse" style="padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:#090e1a; color:var(--text);">
+            <option value="">Select Course</option>
+            <option value="B.Tech">B.Tech</option>
+            <option value="M.Tech">M.Tech</option>
+            <option value="BCA">BCA</option>
+            <option value="MCA">MCA</option>
+            <option value="B.Sc">B.Sc</option>
+            <option value="Diploma">Diploma</option>
+            <option value="MBA">MBA</option>
+            <option value="Other">Other</option>
+          </select>
+        </div>
+
+        <div id="anglePromptBanner" style="display:none; padding:10px 14px; border-radius:10px; margin-bottom:10px; border:1px solid rgba(59,130,246,0.55); background:rgba(59,130,246,0.12); font-weight:700; color:#93c5fd;">
+          Step 1/4: Look Straight at Camera
         </div>
 
         <div class="toolbar">
-          <button id="btnEnrollBrowser" class="btn-green">Register via Browser Camera (15 Frames)</button>
-          <button id="btnEnrollServer" class="btn-primary">Register via Python / CCTV (15 Frames)</button>
+          <button id="btnEnrollBrowser" class="btn-green">Start 4-Angle Capture (12 Frames)</button>
+          <button id="btnEnrollServer" class="btn-primary">Register via Python / CCTV (12 Frames)</button>
           <label class="file-btn">
             Register from Photo
             <input type="file" id="enrollPhotoInput" accept="image/*" hidden />
@@ -2419,6 +2660,27 @@ __BASE_CSS__
     const offscreenCtx = offscreenCanvas.getContext("2d");
 
     const enrollNameInput = document.getElementById("enrollName");
+    const enrollRollInput = document.getElementById("enrollRoll");
+    const enrollDobInput = document.getElementById("enrollDob");
+    const enrollHostelInput = document.getElementById("enrollHostel");
+    const enrollBranchInput = document.getElementById("enrollBranch");
+    const enrollCourseInput = document.getElementById("enrollCourse");
+    const anglePromptBanner = document.getElementById("anglePromptBanner");
+
+    function appendStudentMeta(fd) {
+      fd.append("roll_number", enrollRollInput ? enrollRollInput.value.trim() : "");
+      fd.append("dob", enrollDobInput ? enrollDobInput.value.trim() : "");
+      fd.append("hostel_name", enrollHostelInput ? enrollHostelInput.value.trim() : "");
+      fd.append("branch", enrollBranchInput ? enrollBranchInput.value.trim() : "");
+      fd.append("course", enrollCourseInput ? enrollCourseInput.value.trim() : "");
+    }
+
+    function angleGuidanceForCount(captured) {
+      if (captured < 3) return "Step 1/4: Look Straight at Camera";
+      if (captured < 6) return "Step 2/4: Turn Head Slightly Left";
+      if (captured < 9) return "Step 3/4: Turn Head Slightly Right";
+      return "Step 4/4: Tilt Slightly Down (Classroom Walk Angle)";
+    }
     const btnEnrollBrowser = document.getElementById("btnEnrollBrowser");
     const btnEnrollServer = document.getElementById("btnEnrollServer");
     const enrollPhotoInput = document.getElementById("enrollPhotoInput");
@@ -2611,11 +2873,15 @@ __BASE_CSS__
         showStage("browser");
         enrollProgressFill.style.width = "0%";
         enrollProgressTrack.style.display = "block";
+        if (anglePromptBanner) {
+          anglePromptBanner.style.display = "block";
+          anglePromptBanner.textContent = angleGuidanceForCount(0);
+        }
         loopRunning = true;
-        setStatus(`Capturing 15 live frames for '${name}'...`);
+        setStatus(`Capturing 12 fast multi-angle frames for '${name}'...`);
 
         let isFirst = true;
-        const target = 15;
+        const target = 12;
         while (loopRunning && activeSource === "browser") {
           if (videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
             await new Promise((r) => setTimeout(r, 50));
@@ -2633,6 +2899,7 @@ __BASE_CSS__
           fd.append("target_frames", String(target));
           fd.append("reset", isFirst ? "true" : "false");
           fd.append("check_liveness", "true");
+          appendStudentMeta(fd);
           fd.append("file", blob, "frame.jpg");
           isFirst = false;
 
@@ -2640,17 +2907,23 @@ __BASE_CSS__
           const data = await res.json();
           const pct = Math.round((data.captured / data.target) * 100);
           enrollProgressFill.style.width = `${pct}%`;
+          if (anglePromptBanner) {
+            anglePromptBanner.textContent = data.status === "complete"
+              ? `Done! Saved ${data.name} (4 angles + portrait + profile)`
+              : angleGuidanceForCount(data.captured || 0);
+          }
 
           if (data.status === "no_face") {
             clearOverlay();
-            setStatus(`Registering ${data.name} (${data.captured}/${data.target}) — look straight at camera.`);
+            setStatus(`Registering ${data.name} (${data.captured}/${data.target}) — keep face visible.`);
           } else if (data.status === "spoof_detected") {
             drawEnrollBox(data.bbox, data.frame_width, data.frame_height, `SPOOF BLOCKED (${data.spoof_type})`, "#ef4444");
             setStatus(`Proxy/spoof blocked (${data.spoof_type}, live=${Number(data.liveness_score).toFixed(2)}) — use a real live face!`);
             await refreshState();
           } else if (data.status === "capturing") {
-            drawEnrollBox(data.bbox, data.frame_width, data.frame_height, `Registering ${data.name}: ${data.captured}/${data.target}`, "#22c55e");
-            setStatus(`Registering ${data.name}: captured ${data.captured}/${data.target} live frames...`);
+            const stepText = angleGuidanceForCount(data.captured || 0);
+            drawEnrollBox(data.bbox, data.frame_width, data.frame_height, `${stepText} (${data.captured}/${data.target})`, "#22c55e");
+            setStatus(`${stepText} — captured ${data.captured}/${data.target}...`);
           } else if (data.status === "complete") {
             drawEnrollBox(data.bbox, data.frame_width, data.frame_height, `Registered ${data.name}!`, "#22c55e");
             setStatus(`Registration complete for '${data.name}'!`);
@@ -2711,6 +2984,7 @@ __BASE_CSS__
       fd.append("target_frames", "1");
       fd.append("reset", "true");
       fd.append("check_liveness", "false");
+      appendStudentMeta(fd);
       fd.append("file", file);
       const res = await fetch("/api/enroll/frame", { method: "POST", body: fd });
       const data = await res.json();
@@ -2872,6 +3146,7 @@ __BASE_CSS__
       <a class="nav-tab" href="/">Live Attendance</a>
       <a class="nav-tab active" href="/multi">Multi-Camera Grid</a>
       <a class="nav-tab" href="/teacher-dashboard">Teacher Dashboard</a>
+      <a class="nav-tab" href="/students">Students Directory</a>
       <a class="nav-tab" href="/register">+ Register Face</a>
     </nav>
 
@@ -3480,6 +3755,12 @@ __BASE_CSS__
     btnStartClass.onclick = async () => {
       const cam_id = roomSelect.value;
       if (!cam_id) return;
+      const res = await fetch("/api/teacher/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cam_id, duration_seconds: 300 }),
+      });
+      if (res.ok) renderTeacherState(await res.json());
       btnStartClass.disabled = true;
       try {
         const res = await fetch("/api/teacher/start", {
@@ -3507,6 +3788,302 @@ __BASE_CSS__
     roomSelect.onchange = refreshTeacher;
     refreshTeacher();
     setInterval(refreshTeacher, 1000);
+  </script>
+</body>
+</html>
+""".replace("__BASE_CSS__", BASE_CSS)
+
+
+STUDENTS_UI_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Students Directory - Face Recognition Attendance</title>
+  <style>
+__BASE_CSS__
+    .dir-stats {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    @media (max-width: 780px) {
+      .dir-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .dir-stat {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .dir-stat-label { color: var(--muted); font-size: 0.78rem; }
+    .dir-stat-val { font-size: 1.4rem; font-weight: 800; margin-top: 4px; }
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+    .filter-bar input, .filter-bar select {
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #090e1a;
+      color: var(--text);
+      font-size: 0.9rem;
+    }
+    .students-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+      gap: 14px;
+      margin-top: 16px;
+    }
+    .student-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px;
+      display: flex;
+      gap: 14px;
+      align-items: flex-start;
+    }
+    .student-avatar {
+      width: 78px;
+      height: 78px;
+      border-radius: 12px;
+      object-fit: cover;
+      border: 1px solid var(--border);
+      background: #090e1a;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 800;
+      font-size: 1.3rem;
+      color: #93c5fd;
+    }
+    .student-info {
+      flex: 1;
+      min-width: 0;
+    }
+    .student-name {
+      font-size: 1.02rem;
+      font-weight: 700;
+      margin-bottom: 2px;
+    }
+    .student-roll {
+      color: #93c5fd;
+      font-size: 0.82rem;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+    .student-meta {
+      font-size: 0.8rem;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .student-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .tag {
+      font-size: 0.74rem;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: #090e1a;
+      color: var(--text);
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Students Directory</h1>
+        <div class="subtitle">All registered students, face portraits, roll numbers, branches, courses, and hostel details</div>
+      </div>
+      <div class="pills">
+        <a class="btn-link btn-primary" href="/register">+ Register New Student</a>
+        <a class="btn-link" href="/api/students/export">Export CSV</a>
+      </div>
+    </header>
+
+    <nav class="nav-tabs">
+      <a class="nav-tab" href="/">Live Attendance</a>
+      <a class="nav-tab" href="/multi">Multi-Camera Grid</a>
+      <a class="nav-tab" href="/teacher-dashboard">Teacher Dashboard</a>
+      <a class="nav-tab active" href="/students">Students Directory</a>
+      <a class="nav-tab" href="/register">+ Register Face</a>
+    </nav>
+
+    <div class="dir-stats">
+      <div class="dir-stat">
+        <div class="dir-stat-label">Total Registered Students</div>
+        <div class="dir-stat-val" id="statTotal" style="color: var(--green);">0</div>
+      </div>
+      <div class="dir-stat">
+        <div class="dir-stat-label">Branches</div>
+        <div class="dir-stat-val" id="statBranches">0</div>
+      </div>
+      <div class="dir-stat">
+        <div class="dir-stat-label">Courses</div>
+        <div class="dir-stat-val" id="statCourses">0</div>
+      </div>
+      <div class="dir-stat">
+        <div class="dir-stat-label">Hostels</div>
+        <div class="dir-stat-val" id="statHostels">0</div>
+      </div>
+    </div>
+
+    <section class="card">
+      <div class="filter-bar">
+        <input type="text" id="searchInput" placeholder="Search by Name or Roll Number..." style="flex:1; min-width:220px;" />
+        <select id="branchFilter"><option value="">All Branches</option></select>
+        <select id="courseFilter"><option value="">All Courses</option></select>
+        <select id="hostelFilter"><option value="">All Hostels</option></select>
+      </div>
+    </section>
+
+    <div class="students-grid" id="studentsGrid"></div>
+  </div>
+
+  <script>
+    const searchInput = document.getElementById("searchInput");
+    const branchFilter = document.getElementById("branchFilter");
+    const courseFilter = document.getElementById("courseFilter");
+    const hostelFilter = document.getElementById("hostelFilter");
+    const studentsGrid = document.getElementById("studentsGrid");
+    let allStudents = [];
+
+    function populateSelect(sel, label, items) {
+      const prev = sel.value;
+      sel.innerHTML = `<option value="">${label}</option>`;
+      (items || []).forEach((v) => {
+        const opt = document.createElement("option");
+        opt.value = v;
+        opt.textContent = v;
+        sel.appendChild(opt);
+      });
+      if (prev && items.includes(prev)) sel.value = prev;
+    }
+
+    function renderStudents() {
+      const q = searchInput.value.trim().toLowerCase();
+      const bf = branchFilter.value;
+      const cf = courseFilter.value;
+      const hf = hostelFilter.value;
+
+      const filtered = allStudents.filter((s) => {
+        if (bf && s.branch !== bf) return false;
+        if (cf && s.course !== cf) return false;
+        if (hf && s.hostel_name !== hf) return false;
+        if (q) {
+          const hay = `${s.name} ${s.roll_number} ${s.branch} ${s.course} ${s.hostel_name}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      studentsGrid.innerHTML = "";
+      if (filtered.length === 0) {
+        studentsGrid.innerHTML = '<section class="card" style="grid-column:1/-1; text-align:center; padding:28px; color:var(--muted);">No matching students found. Click <b>+ Register New Student</b> to enroll a student.</section>';
+        return;
+      }
+
+      filtered.forEach((s) => {
+        const card = document.createElement("div");
+        card.className = "student-card";
+
+        if (s.has_photo) {
+          const img = document.createElement("img");
+          img.className = "student-avatar";
+          img.src = `/api/students/${encodeURIComponent(s.id)}/photo?t=${encodeURIComponent(s.registered_at)}`;
+          img.alt = s.name;
+          card.appendChild(img);
+        } else {
+          const fallback = document.createElement("div");
+          fallback.className = "student-avatar";
+          fallback.textContent = (s.name || "?").slice(0, 2).toUpperCase();
+          card.appendChild(fallback);
+        }
+
+        const info = document.createElement("div");
+        info.className = "student-info";
+
+        const headRow = document.createElement("div");
+        headRow.style.cssText = "display:flex; justify-content:space-between; align-items:flex-start; gap:8px;";
+        const nameEl = document.createElement("div");
+        nameEl.className = "student-name";
+        nameEl.textContent = s.name;
+
+        const delBtn = document.createElement("button");
+        delBtn.className = "btn-danger";
+        delBtn.style.cssText = "padding:3px 8px; font-size:0.75rem;";
+        delBtn.textContent = "Delete";
+        delBtn.onclick = async () => {
+          if (!confirm(`Delete student '${s.name}' and their face data?`)) return;
+          const res = await fetch(`/api/enrolled/${encodeURIComponent(s.id)}`, { method: "DELETE" });
+          if (res.ok) await loadDirectory();
+        };
+        headRow.appendChild(nameEl);
+        headRow.appendChild(delBtn);
+
+        const rollEl = document.createElement("div");
+        rollEl.className = "student-roll";
+        rollEl.textContent = `Roll No: ${s.roll_number}`;
+
+        const metaEl = document.createElement("div");
+        metaEl.className = "student-meta";
+        metaEl.innerHTML =
+          `DOB: <b>${s.dob}</b><br>` +
+          `Hostel: <b>${s.hostel_name}</b><br>` +
+          `Registered: ${s.registered_at}`;
+
+        const tags = document.createElement("div");
+        tags.className = "student-tags";
+        [s.branch, s.course, s.angles_captured].forEach((val) => {
+          if (val && val !== "—") {
+            const t = document.createElement("span");
+            t.className = "tag";
+            t.textContent = val;
+            tags.appendChild(t);
+          }
+        });
+
+        info.appendChild(headRow);
+        info.appendChild(rollEl);
+        info.appendChild(metaEl);
+        info.appendChild(tags);
+        card.appendChild(info);
+        studentsGrid.appendChild(card);
+      });
+    }
+
+    async function loadDirectory() {
+      const res = await fetch("/api/students");
+      if (!res.ok) return;
+      const data = await res.json();
+      allStudents = data.students || [];
+      const sum = data.summary || {};
+      document.getElementById("statTotal").textContent = String(sum.total || 0);
+      document.getElementById("statBranches").textContent = String((sum.branches || []).length);
+      document.getElementById("statCourses").textContent = String((sum.courses || []).length);
+      document.getElementById("statHostels").textContent = String((sum.hostels || []).length);
+      populateSelect(branchFilter, "All Branches", sum.branches || []);
+      populateSelect(courseFilter, "All Courses", sum.courses || []);
+      populateSelect(hostelFilter, "All Hostels", sum.hostels || []);
+      renderStudents();
+    }
+
+    searchInput.oninput = renderStudents;
+    branchFilter.onchange = renderStudents;
+    courseFilter.onchange = renderStudents;
+    hostelFilter.onchange = renderStudents;
+    loadDirectory();
   </script>
 </body>
 </html>

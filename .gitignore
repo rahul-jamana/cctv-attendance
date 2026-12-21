@@ -9,3 +9,5 @@ __pycache__/
 embeddings.pkl
 attendance.csv
 settings.json
+students_db.json
+student_faces/
