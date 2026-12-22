@@ -16,6 +16,8 @@ Then open http://127.0.0.1:8000 in your browser.
 from __future__ import annotations
 
 import csv
+import hashlib
+import hmac
 import io
 import os
 import re
@@ -30,9 +32,10 @@ from typing import Annotated
 import cv2
 import numpy as np
 import uvicorn
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import (
     HTMLResponse,
+    JSONResponse,
     PlainTextResponse,
     Response,
     StreamingResponse,
@@ -74,6 +77,26 @@ class TeacherControlPayload(BaseModel):
 
     cam_id: str = Field(..., min_length=1)
     duration_seconds: int = Field(default=300, ge=30, le=3600)
+
+
+class PinLoginPayload(BaseModel):
+    """Payload for unlocking the temporary site PIN."""
+
+    pin: str = Field(..., min_length=1, max_length=32)
+
+
+SITE_PIN = os.environ.get("CCTV_SITE_PIN", "2005").strip()
+PIN_COOKIE_NAME = "cctv_pin_auth"
+_PIN_SECRET = os.environ.get("CCTV_PIN_SECRET", "cctv-testing-pin-salt-2005")
+
+
+def _expected_pin_cookie(pin: str) -> str:
+    """Return deterministic HMAC token for the active site PIN."""
+    return hmac.new(
+        _PIN_SECRET.encode("utf-8"),
+        pin.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 class AttendanceWebState:
@@ -303,6 +326,175 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Face Recognition Attendance Web App", lifespan=lifespan)
+
+PIN_LOCK_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Access PIN Required</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: #f5f5f5;
+      color: #111111;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+    }
+    .card {
+      width: 100%;
+      max-width: 380px;
+      background: #ffffff;
+      border: 1px solid #d4d4d4;
+      border-radius: 10px;
+      padding: 26px 22px;
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.06);
+      text-align: center;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 20px;
+      font-weight: 700;
+    }
+    p {
+      margin: 0 0 18px;
+      font-size: 13px;
+      color: #555555;
+      line-height: 1.45;
+    }
+    input {
+      width: 100%;
+      padding: 12px 14px;
+      font-size: 20px;
+      letter-spacing: 6px;
+      text-align: center;
+      border: 1px solid #222222;
+      border-radius: 8px;
+      outline: none;
+      background: #ffffff;
+      color: #111111;
+      margin-bottom: 12px;
+    }
+    button {
+      width: 100%;
+      padding: 12px 16px;
+      font-size: 15px;
+      font-weight: 600;
+      border: none;
+      border-radius: 8px;
+      background: #111111;
+      color: #ffffff;
+      cursor: pointer;
+    }
+    button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+    .err {
+      min-height: 18px;
+      margin-top: 10px;
+      font-size: 13px;
+      color: #b91c1c;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Website Locked (Testing)</h1>
+    <p>Enter the 4-digit access PIN to open the portal.</p>
+    <form id="pinForm">
+      <input id="pinInput" type="password" inputmode="numeric" autocomplete="one-time-code" maxlength="12" placeholder="••••" autofocus required />
+      <button id="unlockBtn" type="submit">Unlock Website</button>
+    </form>
+    <div id="errBox" class="err"></div>
+  </div>
+  <script>
+    const form = document.getElementById("pinForm");
+    const input = document.getElementById("pinInput");
+    const btn = document.getElementById("unlockBtn");
+    const errBox = document.getElementById("errBox");
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      errBox.textContent = "";
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/pin-login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pin: input.value.trim() })
+        });
+        if (res.ok) {
+          window.location.reload();
+          return;
+        }
+        const data = await res.json().catch(() => ({}));
+        errBox.textContent = data.detail || "Invalid PIN. Please try again.";
+        input.select();
+      } catch (_err) {
+        errBox.textContent = "Network error. Please try again.";
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+@app.middleware("http")
+async def require_site_pin(request: Request, call_next):
+    """Require the temporary testing PIN cookie before accessing pages or APIs."""
+    pin = (SITE_PIN or "").strip()
+    if not pin:
+        return await call_next(request)
+
+    path = request.url.path
+    if path in {"/api/pin-login", "/api/pin-logout"}:
+        return await call_next(request)
+
+    cookie_val = request.cookies.get(PIN_COOKIE_NAME, "")
+    expected = _expected_pin_cookie(pin)
+    if cookie_val and hmac.compare_digest(cookie_val, expected):
+        return await call_next(request)
+
+    if path.startswith("/api/"):
+        return JSONResponse({"detail": "PIN required"}, status_code=401)
+    return HTMLResponse(content=PIN_LOCK_HTML, status_code=401)
+
+
+@app.post("/api/pin-login")
+def pin_login(payload: PinLoginPayload) -> Response:
+    """Verify the site PIN and set an HttpOnly session cookie."""
+    pin = (SITE_PIN or "").strip()
+    if not pin:
+        return JSONResponse({"ok": True})
+    if not hmac.compare_digest(payload.pin.strip(), pin):
+        raise HTTPException(status_code=401, detail="Invalid PIN")
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(
+        key=PIN_COOKIE_NAME,
+        value=_expected_pin_cookie(pin),
+        httponly=True,
+        samesite="lax",
+        max_age=60 * 60 * 24 * 7,
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/pin-logout")
+def pin_logout() -> Response:
+    """Clear the site PIN cookie."""
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(key=PIN_COOKIE_NAME, path="/")
+    return resp
 
 
 @app.get("/", response_class=HTMLResponse)

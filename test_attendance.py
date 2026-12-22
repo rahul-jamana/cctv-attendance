@@ -25,6 +25,16 @@ def _make_dummy_jpeg_bytes(width: int = 320, height: int = 240) -> bytes:
     return buf.tobytes()
 
 
+def _authed_client() -> TestClient:
+    """Return a TestClient pre-authenticated with the active site PIN cookie."""
+    cookies = {}
+    if web_app.SITE_PIN:
+        cookies[web_app.PIN_COOKIE_NAME] = web_app._expected_pin_cookie(
+            web_app.SITE_PIN
+        )
+    return TestClient(web_app.app, cookies=cookies)
+
+
 def _unit_vec(seed: int, dim: int = 512) -> np.ndarray:
     """Create a deterministic L2-normalized 512-D embedding vector."""
     rng = np.random.default_rng(seed)
@@ -499,7 +509,7 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
             temp_state.liveness_detector = fake_liveness
 
             with patch.object(web_app, "state", temp_state):
-                client = TestClient(web_app.app)
+                client = _authed_client()
 
                 # 1. Verify initial state and credential masking on RTSP settings.
                 res = client.get("/api/state")
@@ -640,7 +650,7 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
                 attendance_path=os.path.join(tmp, "attendance.csv"),
             )
             with patch.object(web_app, "state", temp_state):
-                client = TestClient(web_app.app)
+                client = _authed_client()
 
                 res_home = client.get("/")
                 self.assertEqual(res_home.status_code, 200)
@@ -662,7 +672,7 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
                 settings_path=settings_file,
             )
             with patch.object(web_app, "state", st1):
-                client = TestClient(web_app.app)
+                client = _authed_client()
                 res = client.post(
                     "/api/settings",
                     json={
@@ -702,7 +712,7 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
             )
             st.camera_source = 0
             with patch.object(web_app, "state", st):
-                client = TestClient(web_app.app)
+                client = _authed_client()
                 res = client.post(
                     "/api/settings",
                     json={"threshold": 0.40, "consecutive_required": 3, "det_size": 640},
@@ -794,7 +804,7 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
             st.face_app = fake_app
             st.liveness_detector = fake_live
             with patch.object(web_app, "state", st):
-                client = TestClient(web_app.app)
+                client = _authed_client()
                 html = client.get("/").text
                 self.assertIn("Live Scanned Now", html)
 
@@ -815,7 +825,7 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
                 settings_path=os.path.join(tmp, "settings.json"),
             )
             with patch.object(web_app, "state", st):
-                client = TestClient(web_app.app)
+                client = _authed_client()
                 multi_res = client.get("/multi")
                 self.assertEqual(multi_res.status_code, 200)
                 self.assertIn("Multi-Camera Classroom Grid", multi_res.text)
@@ -854,7 +864,7 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
                 {"id": "c8", "name": "D8 - Camera 01", "source": "0"},
             ]
             with patch.object(web_app, "state", st):
-                client = TestClient(web_app.app)
+                client = _authed_client()
                 page = client.get("/teacher-dashboard")
                 self.assertEqual(page.status_code, 200)
                 self.assertIn("Teacher Attendance Dashboard", page.text)
@@ -891,7 +901,7 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
             st.liveness_detector = fake_live
             st.consecutive_required = 1
             with patch.object(web_app, "state", st):
-                client = TestClient(web_app.app)
+                client = _authed_client()
                 dir_page = client.get("/students")
                 self.assertEqual(dir_page.status_code, 200)
                 self.assertIn("Students Directory", dir_page.text)
@@ -958,7 +968,7 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
                 )
 
     def test_student_only_register_page_is_isolated_and_clean(self) -> None:
-        client = TestClient(web_app.app)
+        client = _authed_client()
         res = client.get("/student-register")
         self.assertEqual(res.status_code, 200)
         self.assertIn("Student Face Registration Form", res.text)
@@ -990,7 +1000,7 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
             st.face_app = fake_app
             st.liveness_detector = fake_live
             with patch.object(web_app, "state", st):
-                client = TestClient(web_app.app)
+                client = _authed_client()
                 r1 = client.post(
                     "/api/enroll/frame",
                     data={
@@ -1045,7 +1055,7 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
             )
             st.face_app = fake_app
             with patch.object(web_app, "state", st):
-                client = TestClient(web_app.app)
+                client = _authed_client()
                 res = client.post(
                     "/api/enroll/frame",
                     data={"name": "Solo Student", "target_frames": "4", "reset": "true"},
@@ -1087,7 +1097,7 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
                 patch.object(web_app, "state", st),
                 patch.object(core, "post_to_google_sheet", side_effect=fake_post),
             ):
-                client = TestClient(web_app.app)
+                client = _authed_client()
                 res = client.post(
                     "/api/google_sheets/sync_all",
                     json={"google_sheets_url": "https://script.google.com/macros/s/demo/exec"},
@@ -1121,6 +1131,52 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
         self.assertAlmostEqual(
             core._effective_similarity_threshold((0, 0, 40, 40), 0.36), 0.30
         )
+
+
+class TestSitePinLock(unittest.TestCase):
+    """Tests for temporary testing PIN protection across pages and APIs."""
+
+    def test_pin_2005_blocks_unauthenticated_and_unlocks_on_login(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = web_app.AttendanceWebState(
+                embeddings_path=os.path.join(tmp, "embeddings.pkl"),
+                attendance_path=os.path.join(tmp, "attendance.csv"),
+                settings_path=os.path.join(tmp, "settings.json"),
+            )
+            with (
+                patch.object(web_app, "state", st),
+                patch.object(web_app, "SITE_PIN", "2005"),
+            ):
+                client = TestClient(web_app.app)
+
+                # Unauthenticated HTML pages show PIN lock screen
+                for page in ("/", "/student-register", "/students", "/teacher-dashboard"):
+                    res = client.get(page)
+                    self.assertEqual(res.status_code, 401)
+                    self.assertIn("Website Locked (Testing)", res.text)
+
+                # Unauthenticated API calls return 401 JSON
+                res = client.get("/api/students")
+                self.assertEqual(res.status_code, 401)
+                self.assertEqual(res.json()["detail"], "PIN required")
+
+                # Wrong PIN rejected
+                bad = client.post("/api/pin-login", json={"pin": "1234"})
+                self.assertEqual(bad.status_code, 401)
+
+                # Correct PIN 2005 sets cookie and unlocks all pages & APIs
+                ok = client.post("/api/pin-login", json={"pin": "2005"})
+                self.assertEqual(ok.status_code, 200)
+                self.assertIn(web_app.PIN_COOKIE_NAME, ok.cookies)
+
+                self.assertEqual(client.get("/").status_code, 200)
+                self.assertEqual(client.get("/student-register").status_code, 200)
+                self.assertEqual(client.get("/api/students").status_code, 200)
+
+                # Logout re-locks access
+                out = client.post("/api/pin-logout")
+                self.assertEqual(out.status_code, 200)
+                self.assertEqual(client.get("/api/students").status_code, 401)
 
 
 if __name__ == "__main__":
