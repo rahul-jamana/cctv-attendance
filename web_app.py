@@ -456,7 +456,13 @@ async def require_site_pin(request: Request, call_next):
         return await call_next(request)
 
     path = request.url.path
-    if path in {"/api/pin-login", "/api/pin-logout"}:
+    if path in {
+        "/api/pin-login",
+        "/api/pin-logout",
+        "/student-register",
+        "/api/enroll/frame",
+        "/api/enroll/cancel",
+    }:
         return await call_next(request)
 
     cookie_val = request.cookies.get(PIN_COOKIE_NAME, "")

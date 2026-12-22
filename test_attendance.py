@@ -1149,8 +1149,12 @@ class TestSitePinLock(unittest.TestCase):
             ):
                 client = TestClient(web_app.app)
 
-                # Unauthenticated HTML pages show PIN lock screen
-                for page in ("/", "/student-register", "/students", "/teacher-dashboard"):
+                # Student self-registration page & enroll endpoints are open without PIN
+                self.assertEqual(client.get("/student-register").status_code, 200)
+                self.assertEqual(client.post("/api/enroll/cancel").status_code, 200)
+
+                # Main dashboards show PIN lock screen without PIN
+                for page in ("/", "/students", "/teacher-dashboard", "/register", "/multi"):
                     res = client.get(page)
                     self.assertEqual(res.status_code, 401)
                     self.assertIn("Website Locked (Testing)", res.text)
