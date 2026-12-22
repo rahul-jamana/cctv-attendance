@@ -53,6 +53,13 @@ class SettingsPayload(BaseModel):
     liveness_threshold: float = Field(default=core.LIVENESS_THRESHOLD, ge=0.10, le=0.95)
     det_size: int = Field(default=640, ge=320, le=1280)
     camera_source: str | None = Field(default=None)
+    google_sheets_url: str | None = Field(default=None)
+
+
+class GoogleSheetsSyncPayload(BaseModel):
+    """Payload for configuring and syncing Google Sheets."""
+
+    google_sheets_url: str | None = Field(default=None)
 
 
 class CameraCreatePayload(BaseModel):
@@ -145,6 +152,9 @@ class AttendanceWebState:
         self.multi_cam_stops: dict[str, threading.Event] = {}
         self.multi_cam_counts: dict[str, dict[str, int]] = {}
         self.teacher_sessions: dict[str, dict[str, object]] = {}
+        self.google_sheets_url: str = str(
+            saved.get("google_sheets_url") or core.GOOGLE_SHEETS_URL_ENV
+        ).strip()
 
     def persist_settings(self) -> None:
         """Save current settings to ``settings.json`` when configured."""
@@ -159,6 +169,7 @@ class AttendanceWebState:
                 "det_size": self.det_size,
                 "camera_source": str(self.camera_source),
                 "cameras": self.cameras,
+                "google_sheets_url": self.google_sheets_url,
             },
             self.settings_path,
         )
@@ -256,6 +267,7 @@ def _snapshot_state() -> dict[str, object]:
             "recent_spoofs": list(reversed(state.spoof_events[-10:])),
             "model_pack": core.MODEL_PACK,
             "server_camera_active": state.server_cam_active,
+            "google_sheets_url": state.google_sheets_url,
             "live_detections": (
                 list(state.live_detections)
                 if (time.monotonic() - state.live_det_ts) <= 2.5
@@ -477,6 +489,97 @@ def get_student_photo(student_id: str) -> Response:
         return Response(content=f.read(), media_type="image/jpeg")
 
 
+def _sync_student_async(student_rec: dict[str, object]) -> None:
+    """Push a newly registered student record to Google Sheets in background."""
+    url = state.google_sheets_url.strip()
+    if not url:
+        return
+    payload = {"type": "student", **student_rec}
+    threading.Thread(
+        target=core.post_to_google_sheet,
+        args=(url, payload),
+        daemon=True,
+    ).start()
+
+
+def _sync_attendance_async(names: list[str], camera_label: str = "CCTV") -> None:
+    """Push newly marked attendance rows to Google Sheets in background."""
+    url = state.google_sheets_url.strip()
+    if not url or not names:
+        return
+    sdb = core.load_students_db(state.students_db_path)
+    date_str = time.strftime("%Y-%m-%d")
+    time_str = time.strftime("%H:%M:%S")
+    for person_name in names:
+        rec = sdb.get(person_name, {})
+        payload: dict[str, object] = {
+            "type": "attendance",
+            "name": person_name,
+            "roll_number": str(rec.get("roll_number") or ""),
+            "branch": str(rec.get("branch") or ""),
+            "course": str(rec.get("course") or ""),
+            "hostel_name": str(rec.get("hostel_name") or ""),
+            "date": date_str,
+            "time": time_str,
+            "camera": camera_label,
+        }
+        threading.Thread(
+            target=core.post_to_google_sheet,
+            args=(url, payload),
+            daemon=True,
+        ).start()
+
+
+@app.post("/api/google_sheets/sync_all")
+def sync_all_to_google_sheets(
+    payload: GoogleSheetsSyncPayload | None = None,
+) -> dict[str, object]:
+    """Save optional webhook URL and push all students + attendance to Google Sheets."""
+    with state.lock:
+        if payload is not None and payload.google_sheets_url is not None:
+            state.google_sheets_url = payload.google_sheets_url.strip()
+            state.persist_settings()
+        url = state.google_sheets_url.strip()
+        if not url:
+            raise HTTPException(
+                status_code=400,
+                detail="Please enter your Google Apps Script Web App URL first.",
+            )
+        sdb = core.load_students_db(state.students_db_path)
+        att_rows = _read_attendance_rows(state.attendance_path)
+
+    students = _list_merged_students()
+    enriched_att = []
+    for row in att_rows:
+        nm = str(row.get("name") or "")
+        rec = sdb.get(nm, {})
+        enriched_att.append(
+            {
+                "name": nm,
+                "roll_number": str(rec.get("roll_number") or ""),
+                "branch": str(rec.get("branch") or ""),
+                "course": str(rec.get("course") or ""),
+                "hostel_name": str(rec.get("hostel_name") or ""),
+                "date": str(row.get("date") or ""),
+                "time": str(row.get("time") or ""),
+                "camera": "CCTV",
+            }
+        )
+    ok, msg = core.post_to_google_sheet(
+        url,
+        {"type": "sync_all", "students": students, "attendance": enriched_att},
+        timeout=12.0,
+    )
+    if not ok:
+        raise HTTPException(status_code=502, detail=f"Google Sheets sync failed: {msg}")
+    return {
+        "status": "synced",
+        "students_count": len(students),
+        "attendance_count": len(enriched_att),
+        "message": f"Synced {len(students)} student(s) and {len(enriched_att)} attendance row(s) to Google Sheets.",
+    }
+
+
 def _classroom_label(cam_name: str, index: int) -> str:
     """Map camera names like ``D8 - Camera 01`` to ``Classroom 8``."""
     match = re.match(r"^\s*D(\d+)\b", cam_name.strip(), re.IGNORECASE)
@@ -595,6 +698,8 @@ def _run_teacher_attendance_worker(
                 state.session_logged.update(newly_marked)
                 _record_spoof_events(new_spoofs)
                 _record_live_detections(dets)
+                if newly_marked:
+                    _sync_attendance_async(newly_marked, camera_label=f"Classroom ({cam_id})")
                 sess = state.teacher_sessions.get(cam_id)
                 if sess is not None:
                     marked_list = sess.setdefault("marked_students", [])
@@ -803,6 +908,8 @@ def update_settings(payload: SettingsPayload) -> dict[str, object]:
             state.camera_source = core.merge_masked_camera_source(
                 payload.camera_source, state.camera_source
             )
+        if payload.google_sheets_url is not None:
+            state.google_sheets_url = payload.google_sheets_url.strip()
         state.persist_settings()
     return _snapshot_state()
 
@@ -1093,6 +1200,8 @@ async def enroll_frame(
             bbox=best_bbox,
         )
 
+        _sync_student_async(student_rec)
+
         return {
             "status": "complete",
             "name": clean_name,
@@ -1194,6 +1303,8 @@ async def attendance_frame(
         )
         _record_spoof_events(new_spoofs)
         _record_live_detections(detections)
+        if newly_marked:
+            _sync_attendance_async(newly_marked, camera_label="Browser/Photo")
         serializable_dets = [
             {
                 "bbox": list(det["bbox"]),  # type: ignore[arg-type]
@@ -1375,6 +1486,10 @@ def _server_mjpeg_generator(
                     for d in dets:
                         d["camera"] = cam_name
                 _record_live_detections(dets)
+                if newly_marked:
+                    _sync_attendance_async(
+                        newly_marked, camera_label=cam_name or "RTSP/CCTV"
+                    )
                 marked_now = len(state.session_logged)
 
             with det_lock:
@@ -4047,6 +4162,14 @@ __BASE_CSS__
       </div>
     </div>
 
+    <section class="card" style="margin-bottom:14px;">
+      <div class="filter-bar">
+        <input type="text" id="gsUrlInput" placeholder="Google Sheets Web App URL (https://script.google.com/macros/s/.../exec)" style="flex:1; min-width:260px;" />
+        <button type="button" class="btn-green" id="btnSyncSheets">Save &amp; Sync to Google Sheets</button>
+        <span class="empty-note" id="gsSyncStatus"></span>
+      </div>
+    </section>
+
     <section class="card">
       <div class="filter-bar">
         <input type="text" id="searchInput" placeholder="Search by Name or Roll Number..." style="flex:1; min-width:220px;" />
@@ -4191,7 +4314,43 @@ __BASE_CSS__
     branchFilter.onchange = renderStudents;
     courseFilter.onchange = renderStudents;
     hostelFilter.onchange = renderStudents;
+
+    const gsUrlInput = document.getElementById("gsUrlInput");
+    const gsSyncStatus = document.getElementById("gsSyncStatus");
+    const btnSyncSheets = document.getElementById("btnSyncSheets");
+
+    async function loadSheetsUrl() {
+      const res = await fetch("/api/state");
+      if (res.ok) {
+        const d = await res.json();
+        if (d.google_sheets_url && gsUrlInput) {
+          gsUrlInput.value = d.google_sheets_url;
+        }
+      }
+    }
+
+    if (btnSyncSheets) {
+      btnSyncSheets.onclick = async () => {
+        const url = gsUrlInput.value.trim();
+        gsSyncStatus.textContent = "Syncing...";
+        const res = await fetch("/api/google_sheets/sync_all", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ google_sheets_url: url }),
+        });
+        const data = await res.json();
+        if (res.ok) {
+          gsSyncStatus.style.color = "var(--green)";
+          gsSyncStatus.textContent = data.message || "Synced to Google Sheets!";
+        } else {
+          gsSyncStatus.style.color = "var(--red)";
+          gsSyncStatus.textContent = data.detail || "Sync failed.";
+        }
+      };
+    }
+
     loadDirectory();
+    loadSheetsUrl();
   </script>
 </body>
 </html>

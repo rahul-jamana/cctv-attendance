@@ -1054,6 +1054,50 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
                 self.assertEqual(res["status"], "multiple_faces")
                 self.assertEqual(res["captured"], 0)
 
+    def test_google_sheets_sync_all_posts_students_and_attendance(self) -> None:
+        captured_payloads: list[dict[str, object]] = []
+
+        def fake_post(url: str, payload: dict[str, object], timeout: float = 6.0):
+            captured_payloads.append({"url": url, "payload": payload})
+            return True, "HTTP 200"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = web_app.AttendanceWebState(
+                embeddings_path=os.path.join(tmp, "embeddings.pkl"),
+                attendance_path=os.path.join(tmp, "attendance.csv"),
+                settings_path=os.path.join(tmp, "settings.json"),
+            )
+            core.save_students_db(
+                {
+                    "Rahul": {
+                        "name": "Rahul",
+                        "roll_number": "22CSE001",
+                        "dob": "2004-01-01",
+                        "hostel_name": "Hostel A",
+                        "branch": "Computer Science Engineering",
+                        "course": "B.Tech",
+                        "angles_captured": "4 Angles",
+                        "registered_at": "2026-12-22 12:00:00",
+                    }
+                },
+                st.students_db_path,
+            )
+            core._log_attendance_csv("Rahul", st.attendance_path)
+            with (
+                patch.object(web_app, "state", st),
+                patch.object(core, "post_to_google_sheet", side_effect=fake_post),
+            ):
+                client = TestClient(web_app.app)
+                res = client.post(
+                    "/api/google_sheets/sync_all",
+                    json={"google_sheets_url": "https://script.google.com/macros/s/demo/exec"},
+                )
+                self.assertEqual(res.status_code, 200)
+                self.assertEqual(res.json()["students_count"], 1)
+                self.assertEqual(res.json()["attendance_count"], 1)
+                self.assertEqual(len(captured_payloads), 1)
+                self.assertEqual(captured_payloads[0]["payload"]["type"], "sync_all")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

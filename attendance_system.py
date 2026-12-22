@@ -60,6 +60,7 @@ ATTENDANCE_FILE = "attendance.csv"
 SETTINGS_FILE = "settings.json"
 STUDENTS_DB_FILE = "students_db.json"
 STUDENT_FACES_DIR = "student_faces"
+GOOGLE_SHEETS_URL_ENV = os.environ.get("GOOGLE_SHEETS_WEBHOOK_URL", "").strip()
 
 # InsightFace's lightweight model pack (~30 MB): combines SCRFD face detection
 # (det_500m) and MobileFaceNet ArcFace 512-D recognition (w600k_mbf) for CPU.
@@ -619,6 +620,29 @@ def save_student_face_image(
     dest = os.path.join(faces_dir, filename)
     cv2.imwrite(dest, crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
     return filename
+
+
+def post_to_google_sheet(
+    webhook_url: str,
+    payload: dict[str, object],
+    timeout: float = 6.0,
+) -> tuple[bool, str]:
+    """Send a JSON event to a Google Apps Script Web App URL."""
+    url = webhook_url.strip()
+    if not url or not url.lower().startswith(("http://", "https://")):
+        return False, "Google Sheets webhook URL is not configured."
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= resp.status < 400, f"HTTP {resp.status}"
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+        return False, str(exc)
 
 
 def get_execution_providers() -> tuple[list[str], int]:
