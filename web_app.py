@@ -2769,7 +2769,7 @@ __BASE_CSS__
         <div class="enroll-row" style="display:grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap:10px; margin-bottom:12px;">
           <input type="text" id="enrollName" placeholder="Full Name * (e.g., Rahul Jamana)" />
           <input type="text" id="enrollRoll" placeholder="Roll Number (e.g., 21CSE045)" />
-          <input type="date" id="enrollDob" title="Date of Birth" />
+          <input type="date" id="enrollDob" title="Date of Birth" min="1950-01-01" style="cursor:pointer;" onkeydown="if(event.key!=='Tab')event.preventDefault();" onpaste="return false;" onclick="if(this.showPicker)this.showPicker();" />
           <input type="text" id="enrollHostel" placeholder="Hostel Name (e.g., Hostel A / Day Scholar)" />
           <select id="enrollBranch" style="padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:#090e1a; color:var(--text);">
             <option value="">Select Branch</option>
@@ -4541,7 +4541,7 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
         </div>
         <div class="field">
           <label for="sDob">Date of Birth *</label>
-          <input type="date" id="sDob" required />
+          <input type="date" id="sDob" required min="1950-01-01" style="cursor:pointer;" onkeydown="if(event.key!=='Tab')event.preventDefault();" onpaste="return false;" onclick="if(this.showPicker)this.showPicker();" />
         </div>
         <div class="field">
           <label for="sHostel">Hostel Name</label>
@@ -4634,6 +4634,7 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
     const sName = document.getElementById("sName");
     const sRoll = document.getElementById("sRoll");
     const sDob = document.getElementById("sDob");
+    if (sDob) sDob.max = new Date().toISOString().split("T")[0];
     const sHostel = document.getElementById("sHostel");
     const sBranch = document.getElementById("sBranch");
     const sCourse = document.getElementById("sCourse");
