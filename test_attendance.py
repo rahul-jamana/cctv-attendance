@@ -1028,6 +1028,32 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
                 self.assertEqual(r_face["status"], "already_registered")
                 self.assertIn("Rahul", r_face["detail"])
 
+    def test_enrollment_rejects_multiple_faces_in_frame(self) -> None:
+        emb1 = _unit_vec(21)
+        emb2 = _unit_vec(22)
+        fake_app = _FakeFaceApp(
+            lambda _f: [
+                _FakeFace([40, 40, 140, 160], emb1),
+                _FakeFace([180, 40, 280, 160], emb2),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            st = web_app.AttendanceWebState(
+                embeddings_path=os.path.join(tmp, "embeddings.pkl"),
+                attendance_path=os.path.join(tmp, "attendance.csv"),
+                settings_path=os.path.join(tmp, "settings.json"),
+            )
+            st.face_app = fake_app
+            with patch.object(web_app, "state", st):
+                client = TestClient(web_app.app)
+                res = client.post(
+                    "/api/enroll/frame",
+                    data={"name": "Solo Student", "target_frames": "4", "reset": "true"},
+                    files={"file": ("f.jpg", _make_dummy_jpeg_bytes(), "image/jpeg")},
+                ).json()
+                self.assertEqual(res["status"], "multiple_faces")
+                self.assertEqual(res["captured"], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -974,8 +974,31 @@ async def enroll_frame(
                 "bbox": None,
             }
 
-        largest_face = max(faces, key=core._bbox_area)
+        if len(faces) > 1:
+            return {
+                "status": "multiple_faces",
+                "detail": "Multiple faces detected! Only 1 person should be in the camera frame.",
+                "name": clean_name,
+                "captured": len(buf),
+                "target": target_frames,
+                "frame_width": width,
+                "frame_height": height,
+                "bbox": None,
+            }
+
+        largest_face = faces[0]
         bbox = list(core._clamp_bbox(largest_face.bbox, frame.shape))
+        if target_frames > 1 and min(bbox[2] - bbox[0], bbox[3] - bbox[1]) < 60:
+            return {
+                "status": "too_far",
+                "detail": "Face is too small/far — move closer to the camera.",
+                "name": clean_name,
+                "captured": len(buf),
+                "target": target_frames,
+                "frame_width": width,
+                "frame_height": height,
+                "bbox": bbox,
+            }
 
         if liveness_detector is not None and state.liveness_enabled:
             live_info = liveness_detector.predict(
@@ -2993,6 +3016,12 @@ __BASE_CSS__
           if (data.status === "no_face") {
             clearOverlay();
             setStatus(`Registering ${data.name} (${data.captured}/${data.target}) — keep face visible.`);
+          } else if (data.status === "multiple_faces") {
+            clearOverlay();
+            setStatus(data.detail || "Multiple faces detected — only 1 person allowed in frame!");
+          } else if (data.status === "too_far") {
+            drawEnrollBox(data.bbox, data.frame_width, data.frame_height, "MOVE CLOSER", "#f59e0b");
+            setStatus(data.detail || "Move closer to the camera.");
           } else if (data.status === "already_registered") {
             drawEnrollBox(data.bbox, data.frame_width, data.frame_height, "ALREADY REGISTERED", "#ef4444");
             setStatus(data.detail || "Already registered! Double registration is not allowed.");
@@ -4397,6 +4426,16 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
         </select>
       </div>
 
+      <div style="margin-bottom:14px; padding:12px 14px; border:1px solid #888888; background:#fafafa; border-radius:4px; font-size:0.84rem; line-height:1.55;">
+        <strong>Instructions for Best Face Registration:</strong>
+        <ul style="margin:6px 0 0 18px; padding:0;">
+          <li><strong>Clean Background &amp; Single Person:</strong> Stand in front of a plain wall/background. <b>Only 1 face</b> must be in the camera (no other people behind you).</li>
+          <li><strong>Good Lighting:</strong> Face towards light (do not stand with a bright window behind you). Remove mask, cap, or sunglasses.</li>
+          <li><strong>4 Quick Angles:</strong> Hold phone steady at eye level (40–60 cm) and follow: Straight → Left → Right → Slightly Down.</li>
+          <li><strong>One-Time Only:</strong> Double registration (same name, roll number, or face) is blocked.</li>
+        </ul>
+      </div>
+
       <div class="btn-row">
         <button type="button" class="btn-black" id="btnStartScan">Start Face Scan (4 Angles)</button>
         <button type="button" class="btn-outline" id="btnCancelScan" disabled>Cancel</button>
@@ -4554,6 +4593,14 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
           if (data.status === "no_face") {
             sCtx.clearRect(0, 0, sCanvas.width, sCanvas.height);
             sStatus.textContent = `Face not clear (${cap}/${target}) — look at the camera.`;
+          } else if (data.status === "multiple_faces") {
+            sCtx.clearRect(0, 0, sCanvas.width, sCanvas.height);
+            sStatus.style.color = "#dc2626";
+            sStatus.textContent = data.detail || "2+ faces detected! Keep background clean with only 1 face.";
+          } else if (data.status === "too_far") {
+            drawFaceBox(data.bbox, data.frame_width, data.frame_height, "#d97706");
+            sStatus.style.color = "#b45309";
+            sStatus.textContent = data.detail || "Move closer to the camera.";
           } else if (data.status === "already_registered") {
             drawFaceBox(data.bbox, data.frame_width, data.frame_height, "#dc2626");
             sStatus.style.color = "#dc2626";
@@ -4565,6 +4612,7 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
             drawFaceBox(data.bbox, data.frame_width, data.frame_height, "#dc2626");
             sStatus.textContent = "Photo/screen proxy blocked. Please use your real face.";
           } else if (data.status === "capturing") {
+            sStatus.style.color = "#222222";
             drawFaceBox(data.bbox, data.frame_width, data.frame_height, "#16a34a");
             stepBanner.textContent = angleText(cap);
             sStatus.textContent = `${angleText(cap)} (${cap}/${target})`;
