@@ -1230,7 +1230,7 @@ def _find_duplicate_registration(
 async def enroll_frame(
     name: Annotated[str, Form()],
     file: Annotated[UploadFile, File()],
-    target_frames: Annotated[int, Form()] = 3,
+    target_frames: Annotated[int, Form()] = 4,
     reset: Annotated[bool, Form()] = False,
     check_liveness: Annotated[bool, Form()] = True,
     roll_number: Annotated[str, Form()] = "",
@@ -1238,7 +1238,7 @@ async def enroll_frame(
     hostel_name: Annotated[str, Form()] = "",
     branch: Annotated[str, Form()] = "",
     course: Annotated[str, Form()] = "",
-    angles_captured: Annotated[str, Form()] = "3 Angles (Front/Left/Right)",
+    angles_captured: Annotated[str, Form()] = "4 Steps (Front/Left/Right/Final)",
 ) -> dict[str, object]:
     """Process one enrollment frame for ``name`` and save when complete."""
     clean_name = name.strip()
@@ -1396,7 +1396,7 @@ async def enroll_frame(
                 "bbox": bbox,
             }
 
-        grp = max(1, target_frames // 3) if target_frames >= 3 else target_frames
+        grp = max(1, target_frames // 4) if target_frames >= 4 else target_frames
         template = core.build_multi_angle_templates(buf, group_size=grp)
         state.enroll_buffers.pop(clean_name, None)
         best_entry = state.enroll_best_frames.pop(clean_name, None)
@@ -1418,7 +1418,7 @@ async def enroll_frame(
             branch=branch,
             course=course,
             angles_captured=angles_captured
-            if target_frames >= 3
+            if target_frames >= 4
             else "Single Photo",
             frame=best_frame,
             bbox=best_bbox,
@@ -3001,7 +3001,7 @@ __BASE_CSS__
     <div class="layout">
       <section class="card">
         <h2>
-          <span>Student Registration &amp; 3-Step Face Capture</span>
+          <span>Student Registration &amp; 4-Step Smooth Capture</span>
           <span class="empty-note">Saved to students_db.json &amp; embeddings.pkl</span>
         </h2>
 
@@ -3039,7 +3039,7 @@ __BASE_CSS__
         </div>
 
         <div class="toolbar">
-          <button id="btnEnrollBrowser" class="btn-green">Start 3-Step Face Capture</button>
+          <button id="btnEnrollBrowser" class="btn-green">Start 4-Step Smooth Capture</button>
           <button id="btnEnrollServer" class="btn-primary">Register via Python / CCTV (12 Frames)</button>
           <label class="file-btn">
             Register from Photo
@@ -3125,9 +3125,10 @@ __BASE_CSS__
     }
 
     function angleGuidanceForCount(captured) {
-      if (captured < 1) return "Step 1/3: Look Straight at Camera";
-      if (captured < 2) return "Step 2/3: Turn Slightly Left";
-      return "Step 3/3: Turn Slightly Right";
+      if (captured < 1) return "Step 1/4: Look Straight at Camera";
+      if (captured < 2) return "Step 2/4: Turn Slightly Left";
+      if (captured < 3) return "Step 3/4: Turn Slightly Right";
+      return "Step 4/4: Hold Steady (Final Check)";
     }
     const btnEnrollBrowser = document.getElementById("btnEnrollBrowser");
     const btnEnrollServer = document.getElementById("btnEnrollServer");
@@ -3326,10 +3327,10 @@ __BASE_CSS__
           anglePromptBanner.textContent = angleGuidanceForCount(0);
         }
         loopRunning = true;
-        setStatus(`Capturing 3 quick face angles for '${name}'...`);
+        setStatus(`Capturing 4 smooth face steps for '${name}'...`);
 
         let isFirst = true;
-        const target = 3;
+        const target = 4;
         while (loopRunning && activeSource === "browser") {
           if (videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
             await new Promise((r) => setTimeout(r, 50));
@@ -3357,7 +3358,7 @@ __BASE_CSS__
           enrollProgressFill.style.width = `${pct}%`;
           if (anglePromptBanner) {
             anglePromptBanner.textContent = data.status === "complete"
-              ? `Done! Saved ${data.name} (3 angles + portrait + profile)`
+              ? `Done! Saved ${data.name} (4 steps + portrait + profile)`
               : angleGuidanceForCount(data.captured || 0);
           }
 
@@ -4828,11 +4829,11 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
           <ul style="margin:6px 0 0 18px; padding:0;">
             <li><strong>Clean Background &amp; Single Person:</strong> Plain wall/background, <b>only 1 face</b> in camera.</li>
             <li><strong>Good Lighting:</strong> Face towards light. Remove mask, cap, or sunglasses.</li>
-            <li><strong>3 Quick Steps:</strong> Hold steady at eye level: Straight &rarr; Left &rarr; Right.</li>
+            <li><strong>4 Smooth Steps:</strong> Hold steady at eye level: Straight &rarr; Left &rarr; Right &rarr; Final Check.</li>
           </ul>
         </div>
 
-        <div class="step-banner" id="stepBanner" style="display:block;">Step 1/3: Look Straight at Camera</div>
+        <div class="step-banner" id="stepBanner" style="display:block;">Step 1/4: Look Straight at Camera</div>
 
         <div class="cam-box" id="camBox" style="display:block;">
           <video id="sVideo" autoplay playsinline muted></video>
@@ -4854,7 +4855,7 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
       <div id="step3Thanks" style="display:none; text-align:center; padding:18px 8px;">
         <div style="font-size:2.2rem; margin-bottom:8px;">&#10004;</div>
         <h2 style="margin:0 0 8px; font-size:1.3rem;">Thank You!</h2>
-        <p style="margin:0 0 14px; color:#333333;">Your student profile and 3-step face scan have been registered successfully.</p>
+        <p style="margin:0 0 14px; color:#333333;">Your student profile and 4-step face scan have been registered successfully.</p>
         <div class="success-box" id="successBox" style="display:block; text-align:left;"></div>
         <div class="btn-row" style="margin-top:14px;">
           <button type="button" class="btn-black" id="btnDoneHome">Register Another Student</button>
@@ -4898,9 +4899,10 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
     let redirectTimer = null;
 
     function angleText(n) {
-      if (n < 1) return "Step 1/3: Look Straight at Camera";
-      if (n < 2) return "Step 2/3: Turn Slightly Left";
-      return "Step 3/3: Turn Slightly Right";
+      if (n < 1) return "Step 1/4: Look Straight at Camera";
+      if (n < 2) return "Step 2/4: Turn Slightly Left";
+      if (n < 3) return "Step 3/4: Turn Slightly Right";
+      return "Step 4/4: Hold Steady (Final Check)";
     }
 
     function drawFaceBox(bbox, srcW, srcH, color) {
@@ -4968,10 +4970,10 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
         sVideo.srcObject = stream;
         await sVideo.play();
         running = true;
-        sStatus.textContent = "Hold steady and follow the 3 quick steps...";
+        sStatus.textContent = "Hold steady and follow the 4 smooth steps...";
 
         let isFirst = true;
-        const target = 3;
+        const target = 4;
         while (running) {
           if (!sVideo.videoWidth || !sVideo.videoHeight) {
             await new Promise((r) => setTimeout(r, 50));
@@ -5040,7 +5042,7 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
               `Name: ${name}<br>Roll Number: ${roll}<br>Branch: ${branch}<br>Course: ${course}`;
             break;
           }
-          await new Promise((r) => setTimeout(r, 320));
+          await new Promise((r) => setTimeout(r, data.status === "capturing" ? 550 : 250));
         }
       } catch (err) {
         sStatus.style.color = "#dc2626";
@@ -5063,7 +5065,7 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
       sFormError.textContent = "";
       step1Form.style.display = "none";
       step2Camera.style.display = "block";
-      headerSub.textContent = "Step 2 of 2: 3-Step Face Scan";
+      headerSub.textContent = "Step 2 of 2: 4-Step Smooth Face Scan";
       startCameraScan();
     };
 
