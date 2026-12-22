@@ -312,6 +312,12 @@ def students_directory_page() -> HTMLResponse:
     return HTMLResponse(content=STUDENTS_UI_HTML)
 
 
+@app.get("/student-register", response_class=HTMLResponse)
+def student_only_register_page() -> HTMLResponse:
+    """Serve the standalone white/black mobile-friendly student registration form."""
+    return HTMLResponse(content=STUDENT_REGISTER_UI_HTML)
+
+
 def _delete_student_metadata(clean_name: str) -> None:
     """Remove student metadata and face photo (caller holds ``state.lock``)."""
     sdb = core.load_students_db(state.students_db_path)
@@ -4088,6 +4094,412 @@ __BASE_CSS__
 </body>
 </html>
 """.replace("__BASE_CSS__", BASE_CSS)
+
+
+STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Student Face Registration Form</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: #f5f5f5;
+      color: #111111;
+    }
+    .form-container {
+      max-width: 520px;
+      margin: 0 auto;
+      background: #ffffff;
+      border: 1px solid #d4d4d4;
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .gov-header {
+      background: #111111;
+      color: #ffffff;
+      padding: 16px 20px;
+      border-bottom: 3px solid #444444;
+    }
+    .gov-header h1 {
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 700;
+    }
+    .gov-header p {
+      margin: 4px 0 0;
+      font-size: 0.82rem;
+      color: #d4d4d4;
+    }
+    .form-body {
+      padding: 18px 20px 22px;
+    }
+    .field {
+      margin-bottom: 14px;
+    }
+    .field label {
+      display: block;
+      font-size: 0.88rem;
+      font-weight: 600;
+      margin-bottom: 5px;
+      color: #111111;
+    }
+    .field input, .field select {
+      width: 100%;
+      padding: 10px 12px;
+      font-size: 0.95rem;
+      border: 1px solid #888888;
+      border-radius: 4px;
+      background: #ffffff;
+      color: #111111;
+    }
+    .field input:focus, .field select:focus {
+      outline: 2px solid #111111;
+      border-color: #111111;
+    }
+    .btn-row {
+      display: flex;
+      gap: 10px;
+      margin-top: 10px;
+    }
+    .btn-black {
+      flex: 1;
+      padding: 12px 16px;
+      font-size: 0.96rem;
+      font-weight: 700;
+      background: #111111;
+      color: #ffffff;
+      border: 1px solid #111111;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .btn-black:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    .btn-outline {
+      padding: 12px 16px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      background: #ffffff;
+      color: #111111;
+      border: 1px solid #111111;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .btn-outline:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+    .step-banner {
+      display: none;
+      margin-top: 14px;
+      padding: 10px 12px;
+      background: #f0f0f0;
+      border-left: 4px solid #111111;
+      font-size: 0.92rem;
+      font-weight: 700;
+    }
+    .cam-box {
+      display: none;
+      position: relative;
+      margin-top: 12px;
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      background: #000000;
+      border: 1px solid #111111;
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    .cam-box video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .cam-box canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .prog-wrap {
+      display: none;
+      margin-top: 10px;
+      width: 100%;
+      height: 10px;
+      background: #e5e5e5;
+      border: 1px solid #888888;
+      border-radius: 2px;
+      overflow: hidden;
+    }
+    .prog-fill {
+      width: 0%;
+      height: 100%;
+      background: #111111;
+      transition: width 0.15s ease;
+    }
+    .status-msg {
+      margin-top: 10px;
+      font-size: 0.88rem;
+      color: #222222;
+      min-height: 20px;
+    }
+    .success-box {
+      display: none;
+      margin-top: 14px;
+      padding: 14px;
+      border: 2px solid #111111;
+      background: #fafafa;
+      border-radius: 4px;
+      font-size: 0.92rem;
+      line-height: 1.5;
+    }
+  </style>
+</head>
+<body>
+  <div class="form-container">
+    <div class="gov-header">
+      <h1>Student Face Registration Form</h1>
+      <p>Fill your details below and complete the 4-angle face scan</p>
+    </div>
+
+    <div class="form-body">
+      <div class="field">
+        <label for="sName">Full Name *</label>
+        <input type="text" id="sName" placeholder="Enter your full name" required />
+      </div>
+      <div class="field">
+        <label for="sRoll">Roll Number *</label>
+        <input type="text" id="sRoll" placeholder="Enter your roll number" required />
+      </div>
+      <div class="field">
+        <label for="sDob">Date of Birth *</label>
+        <input type="date" id="sDob" required />
+      </div>
+      <div class="field">
+        <label for="sHostel">Hostel Name</label>
+        <input type="text" id="sHostel" placeholder="Hostel name or Day Scholar" />
+      </div>
+      <div class="field">
+        <label for="sBranch">Branch *</label>
+        <select id="sBranch">
+          <option value="">-- Select Branch --</option>
+          <option value="CSE">CSE</option>
+          <option value="AI & ML">AI &amp; ML</option>
+          <option value="IT">IT</option>
+          <option value="ECE">ECE</option>
+          <option value="EEE">EEE</option>
+          <option value="Mechanical">Mechanical</option>
+          <option value="Civil">Civil</option>
+          <option value="Other">Other</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="sCourse">Course *</label>
+        <select id="sCourse">
+          <option value="">-- Select Course --</option>
+          <option value="B.Tech">B.Tech</option>
+          <option value="M.Tech">M.Tech</option>
+          <option value="BCA">BCA</option>
+          <option value="MCA">MCA</option>
+          <option value="B.Sc">B.Sc</option>
+          <option value="Diploma">Diploma</option>
+          <option value="MBA">MBA</option>
+          <option value="Other">Other</option>
+        </select>
+      </div>
+
+      <div class="btn-row">
+        <button type="button" class="btn-black" id="btnStartScan">Start Face Scan (4 Angles)</button>
+        <button type="button" class="btn-outline" id="btnCancelScan" disabled>Cancel</button>
+      </div>
+
+      <div class="step-banner" id="stepBanner">Step 1/4: Look Straight at Camera</div>
+
+      <div class="cam-box" id="camBox">
+        <video id="sVideo" autoplay playsinline muted></video>
+        <canvas id="sCanvas"></canvas>
+      </div>
+
+      <div class="prog-wrap" id="progWrap">
+        <div class="prog-fill" id="progFill"></div>
+      </div>
+
+      <div class="status-msg" id="sStatus">Fill all required (*) fields and click Start Face Scan.</div>
+
+      <div class="success-box" id="successBox"></div>
+    </div>
+  </div>
+
+  <script>
+    const sName = document.getElementById("sName");
+    const sRoll = document.getElementById("sRoll");
+    const sDob = document.getElementById("sDob");
+    const sHostel = document.getElementById("sHostel");
+    const sBranch = document.getElementById("sBranch");
+    const sCourse = document.getElementById("sCourse");
+    const btnStartScan = document.getElementById("btnStartScan");
+    const btnCancelScan = document.getElementById("btnCancelScan");
+    const stepBanner = document.getElementById("stepBanner");
+    const camBox = document.getElementById("camBox");
+    const sVideo = document.getElementById("sVideo");
+    const sCanvas = document.getElementById("sCanvas");
+    const sCtx = sCanvas.getContext("2d");
+    const progWrap = document.getElementById("progWrap");
+    const progFill = document.getElementById("progFill");
+    const sStatus = document.getElementById("sStatus");
+    const successBox = document.getElementById("successBox");
+    const offCanvas = document.createElement("canvas");
+    const offCtx = offCanvas.getContext("2d");
+
+    let stream = null;
+    let running = false;
+
+    function angleText(n) {
+      if (n < 3) return "Step 1/4: Look Straight at Camera";
+      if (n < 6) return "Step 2/4: Turn Slightly Left";
+      if (n < 9) return "Step 3/4: Turn Slightly Right";
+      return "Step 4/4: Tilt Slightly Down";
+    }
+
+    function drawFaceBox(bbox, srcW, srcH, color) {
+      const rect = sCanvas.getBoundingClientRect();
+      if (!rect.width || !rect.height || !bbox) return;
+      sCanvas.width = rect.width;
+      sCanvas.height = rect.height;
+      sCtx.clearRect(0, 0, sCanvas.width, sCanvas.height);
+      const scale = Math.max(rect.width / srcW, rect.height / srcH);
+      const ox = (rect.width - srcW * scale) / 2;
+      const oy = (rect.height - srcH * scale) / 2;
+      const [x1, y1, x2, y2] = bbox;
+      sCtx.strokeStyle = color;
+      sCtx.lineWidth = 3;
+      sCtx.strokeRect(ox + x1 * scale, oy + y1 * scale, (x2 - x1) * scale, (y2 - y1) * scale);
+    }
+
+    async function stopScan(cancelled = false) {
+      running = false;
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+        stream = null;
+      }
+      sVideo.srcObject = null;
+      camBox.style.display = "none";
+      btnStartScan.disabled = false;
+      btnCancelScan.disabled = true;
+      if (cancelled) {
+        await fetch("/api/enroll/cancel", { method: "POST" }).catch(() => {});
+        stepBanner.style.display = "none";
+        progWrap.style.display = "none";
+      }
+    }
+
+    btnCancelScan.onclick = async () => {
+      await stopScan(true);
+      sStatus.textContent = "Registration cancelled.";
+    };
+
+    btnStartScan.onclick = async () => {
+      const name = sName.value.trim();
+      const roll = sRoll.value.trim();
+      const dob = sDob.value.trim();
+      const branch = sBranch.value.trim();
+      const course = sCourse.value.trim();
+      if (!name || !roll || !dob || !branch || !course) {
+        sStatus.textContent = "Please fill Name, Roll Number, Date of Birth, Branch, and Course.";
+        return;
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        sStatus.textContent = "Camera is not supported in this browser or requires HTTPS.";
+        return;
+      }
+      await stopScan(true);
+      successBox.style.display = "none";
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false,
+        });
+        sVideo.srcObject = stream;
+        await sVideo.play();
+        running = true;
+        btnStartScan.disabled = true;
+        btnCancelScan.disabled = false;
+        camBox.style.display = "block";
+        stepBanner.style.display = "block";
+        progWrap.style.display = "block";
+        progFill.style.width = "0%";
+        stepBanner.textContent = angleText(0);
+        sStatus.textContent = "Hold steady and follow the angle steps...";
+
+        let isFirst = true;
+        const target = 12;
+        while (running) {
+          if (!sVideo.videoWidth || !sVideo.videoHeight) {
+            await new Promise((r) => setTimeout(r, 50));
+            continue;
+          }
+          offCanvas.width = sVideo.videoWidth;
+          offCanvas.height = sVideo.videoHeight;
+          offCtx.drawImage(sVideo, 0, 0);
+          const blob = await new Promise((r) => offCanvas.toBlob(r, "image/jpeg", 0.85));
+          if (!blob || !running) break;
+
+          const fd = new FormData();
+          fd.append("name", name);
+          fd.append("target_frames", String(target));
+          fd.append("reset", isFirst ? "true" : "false");
+          fd.append("check_liveness", "true");
+          fd.append("roll_number", roll);
+          fd.append("dob", dob);
+          fd.append("hostel_name", sHostel.value.trim());
+          fd.append("branch", branch);
+          fd.append("course", course);
+          fd.append("file", blob, "frame.jpg");
+          isFirst = false;
+
+          const res = await fetch("/api/enroll/frame", { method: "POST", body: fd });
+          const data = await res.json();
+          const cap = data.captured || 0;
+          progFill.style.width = `${Math.round((cap / target) * 100)}%`;
+
+          if (data.status === "no_face") {
+            sCtx.clearRect(0, 0, sCanvas.width, sCanvas.height);
+            sStatus.textContent = `Face not clear (${cap}/${target}) — look at the camera.`;
+          } else if (data.status === "spoof_detected") {
+            drawFaceBox(data.bbox, data.frame_width, data.frame_height, "#dc2626");
+            sStatus.textContent = "Photo/screen proxy blocked. Please use your real face.";
+          } else if (data.status === "capturing") {
+            drawFaceBox(data.bbox, data.frame_width, data.frame_height, "#16a34a");
+            stepBanner.textContent = angleText(cap);
+            sStatus.textContent = `${angleText(cap)} (${cap}/${target})`;
+          } else if (data.status === "complete") {
+            drawFaceBox(data.bbox, data.frame_width, data.frame_height, "#16a34a");
+            stepBanner.textContent = "Registration Complete!";
+            sStatus.textContent = "Your face and details have been saved.";
+            successBox.style.display = "block";
+            successBox.innerHTML =
+              `<strong>Registration Successful!</strong><br>` +
+              `Name: ${name}<br>Roll Number: ${roll}<br>Branch: ${branch} | Course: ${course}`;
+            await stopScan(false);
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 120));
+        }
+      } catch (err) {
+        sStatus.textContent = `Camera error: ${err.message}`;
+        await stopScan(true);
+      }
+    };
+  </script>
+</body>
+</html>
+"""
 
 
 if __name__ == "__main__":

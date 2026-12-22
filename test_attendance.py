@@ -957,6 +957,20 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
                     client.get("/api/students/Priya%20Das/photo").status_code, 404
                 )
 
+    def test_student_only_register_page_is_isolated_and_clean(self) -> None:
+        client = TestClient(web_app.app)
+        res = client.get("/student-register")
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("Student Face Registration Form", res.text)
+        self.assertIn("sRoll", res.text)
+        self.assertIn("sBranch", res.text)
+        self.assertIn("sCourse", res.text)
+        # Ensure students cannot see admin/CCTV/directory links
+        self.assertNotIn("/multi", res.text)
+        self.assertNotIn("/teacher-dashboard", res.text)
+        self.assertNotIn("/students", res.text)
+        self.assertNotIn("rtsp://", res.text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
