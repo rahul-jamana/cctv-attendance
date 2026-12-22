@@ -971,6 +971,63 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
         self.assertNotIn("/students", res.text)
         self.assertNotIn("rtsp://", res.text)
 
+    def test_duplicate_registration_blocked_by_name_roll_and_face(self) -> None:
+        emb = _unit_vec(15)
+        fake_app = _FakeFaceApp(lambda _f: [_FakeFace([60, 40, 200, 220], emb)])
+        fake_live = _StubLivenessDetector(
+            lambda _f, _b, _t: {
+                "is_real": True,
+                "liveness_score": 0.95,
+                "spoof_type": "Real",
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            st = web_app.AttendanceWebState(
+                embeddings_path=os.path.join(tmp, "embeddings.pkl"),
+                attendance_path=os.path.join(tmp, "attendance.csv"),
+                settings_path=os.path.join(tmp, "settings.json"),
+            )
+            st.face_app = fake_app
+            st.liveness_detector = fake_live
+            with patch.object(web_app, "state", st):
+                client = TestClient(web_app.app)
+                r1 = client.post(
+                    "/api/enroll/frame",
+                    data={
+                        "name": "Rahul",
+                        "target_frames": "1",
+                        "reset": "true",
+                        "roll_number": "22CSE001",
+                    },
+                    files={"file": ("f.jpg", _make_dummy_jpeg_bytes(), "image/jpeg")},
+                ).json()
+                self.assertEqual(r1["status"], "complete")
+
+                # 1. Same name blocked
+                r_name = client.post(
+                    "/api/enroll/frame",
+                    data={"name": "rahul", "target_frames": "1", "reset": "true", "roll_number": "22CSE999"},
+                    files={"file": ("f.jpg", _make_dummy_jpeg_bytes(), "image/jpeg")},
+                ).json()
+                self.assertEqual(r_name["status"], "already_registered")
+
+                # 2. Same roll number blocked
+                r_roll = client.post(
+                    "/api/enroll/frame",
+                    data={"name": "Other Name", "target_frames": "1", "reset": "true", "roll_number": "22cse001"},
+                    files={"file": ("f.jpg", _make_dummy_jpeg_bytes(), "image/jpeg")},
+                ).json()
+                self.assertEqual(r_roll["status"], "already_registered")
+
+                # 3. Different name & roll, but same face blocked
+                r_face = client.post(
+                    "/api/enroll/frame",
+                    data={"name": "Fake Duplicate", "target_frames": "1", "reset": "true", "roll_number": "22CSE777"},
+                    files={"file": ("f.jpg", _make_dummy_jpeg_bytes(), "image/jpeg")},
+                ).json()
+                self.assertEqual(r_face["status"], "already_registered")
+                self.assertIn("Rahul", r_face["detail"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

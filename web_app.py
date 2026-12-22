@@ -875,6 +875,37 @@ def cancel_enrollment() -> dict[str, str]:
     return {"status": "cancelled"}
 
 
+def _find_duplicate_registration(
+    clean_name: str,
+    roll_number: str,
+    emb: np.ndarray | None,
+    emb_db: dict[str, np.ndarray],
+    students_db: dict[str, dict[str, object]],
+) -> str | None:
+    """Return an error message if name, roll number, or face is already registered."""
+    name_low = clean_name.lower()
+    for existing_name in set(emb_db.keys()) | set(students_db.keys()):
+        if existing_name.strip().lower() == name_low:
+            return f"'{existing_name}' is already registered. Double registration is not allowed."
+
+    clean_roll = roll_number.strip().lower()
+    if clean_roll:
+        for existing_name, rec in students_db.items():
+            if str(rec.get("roll_number") or "").strip().lower() == clean_roll:
+                return f"Roll number '{roll_number.strip()}' is already registered for '{existing_name}'."
+
+    if emb is not None and emb_db:
+        matched_name, sim = core._find_best_match(
+            emb, emb_db, max(state.threshold, 0.45)
+        )
+        if matched_name != "Unknown":
+            return (
+                f"This face is already registered as '{matched_name}' "
+                f"({sim * 100:.0f}% match). Double registration is not allowed."
+            )
+    return None
+
+
 @app.post("/api/enroll/frame")
 async def enroll_frame(
     name: Annotated[str, Form()],
@@ -908,6 +939,25 @@ async def enroll_frame(
         if reset:
             state.enroll_buffers[clean_name] = []
             state.enroll_best_frames.pop(clean_name, None)
+
+        emb_db = core.load_embeddings(state.embeddings_path)
+        students_db = core.load_students_db(state.students_db_path)
+        dup_msg = _find_duplicate_registration(
+            clean_name, roll_number, None, emb_db, students_db
+        )
+        if dup_msg:
+            state.enroll_buffers.pop(clean_name, None)
+            state.enroll_best_frames.pop(clean_name, None)
+            return {
+                "status": "already_registered",
+                "detail": dup_msg,
+                "name": clean_name,
+                "captured": 0,
+                "target": target_frames,
+                "frame_width": frame.shape[1],
+                "frame_height": frame.shape[0],
+                "bbox": None,
+            }
 
         buf = state.enroll_buffers.setdefault(clean_name, [])
         faces = face_app.get(frame)
@@ -958,6 +1008,22 @@ async def enroll_frame(
 
         emb = core._extract_embedding(largest_face)
         if emb is not None:
+            face_dup = _find_duplicate_registration(
+                clean_name, roll_number, emb, emb_db, students_db
+            )
+            if face_dup:
+                state.enroll_buffers.pop(clean_name, None)
+                state.enroll_best_frames.pop(clean_name, None)
+                return {
+                    "status": "already_registered",
+                    "detail": face_dup,
+                    "name": clean_name,
+                    "captured": 0,
+                    "target": target_frames,
+                    "frame_width": width,
+                    "frame_height": height,
+                    "bbox": bbox,
+                }
             buf.append(emb)
             area = float((bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
             prev_best = state.enroll_best_frames.get(clean_name)
@@ -2927,6 +2993,11 @@ __BASE_CSS__
           if (data.status === "no_face") {
             clearOverlay();
             setStatus(`Registering ${data.name} (${data.captured}/${data.target}) — keep face visible.`);
+          } else if (data.status === "already_registered") {
+            drawEnrollBox(data.bbox, data.frame_width, data.frame_height, "ALREADY REGISTERED", "#ef4444");
+            setStatus(data.detail || "Already registered! Double registration is not allowed.");
+            await stopRegistration(true);
+            break;
           } else if (data.status === "spoof_detected") {
             drawEnrollBox(data.bbox, data.frame_width, data.frame_height, `SPOOF BLOCKED (${data.spoof_type})`, "#ef4444");
             setStatus(`Proxy/spoof blocked (${data.spoof_type}, live=${Number(data.liveness_score).toFixed(2)}) — use a real live face!`);
@@ -2999,7 +3070,9 @@ __BASE_CSS__
       fd.append("file", file);
       const res = await fetch("/api/enroll/frame", { method: "POST", body: fd });
       const data = await res.json();
-      if (data.status === "complete") {
+      if (data.status === "already_registered") {
+        setStatus(data.detail || "Already registered! Double registration is not allowed.");
+      } else if (data.status === "complete") {
         const showBox = () => drawEnrollBox(data.bbox, data.frame_width, data.frame_height, `Registered ${data.name}`);
         photoPreviewEl.onload = showBox;
         if (photoPreviewEl.complete) showBox();
@@ -4481,6 +4554,13 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
           if (data.status === "no_face") {
             sCtx.clearRect(0, 0, sCanvas.width, sCanvas.height);
             sStatus.textContent = `Face not clear (${cap}/${target}) — look at the camera.`;
+          } else if (data.status === "already_registered") {
+            drawFaceBox(data.bbox, data.frame_width, data.frame_height, "#dc2626");
+            sStatus.style.color = "#dc2626";
+            sStatus.style.fontWeight = "700";
+            sStatus.textContent = data.detail || "Already registered! Double registration is not allowed.";
+            await stopScan(true);
+            break;
           } else if (data.status === "spoof_detected") {
             drawFaceBox(data.bbox, data.frame_width, data.frame_height, "#dc2626");
             sStatus.textContent = "Photo/screen proxy blocked. Please use your real face.";
