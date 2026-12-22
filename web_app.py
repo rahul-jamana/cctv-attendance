@@ -2569,13 +2569,18 @@ __BASE_CSS__
           <input type="text" id="enrollHostel" placeholder="Hostel Name (e.g., Hostel A / Day Scholar)" />
           <select id="enrollBranch" style="padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:#090e1a; color:var(--text);">
             <option value="">Select Branch</option>
-            <option value="CSE">CSE</option>
-            <option value="AI & ML">AI &amp; ML</option>
-            <option value="IT">IT</option>
-            <option value="ECE">ECE</option>
-            <option value="EEE">EEE</option>
-            <option value="Mechanical">Mechanical</option>
-            <option value="Civil">Civil</option>
+            <option value="Aeronautical Engineering">Aeronautical Engineering</option>
+            <option value="Aircraft Maintenance Engineering">Aircraft Maintenance Engineering</option>
+            <option value="Agriculture Engineering">Agriculture Engineering</option>
+            <option value="Food Engineering">Food Engineering</option>
+            <option value="Civil Engineering">Civil Engineering</option>
+            <option value="Civil and Environmental Engineering">Civil and Environmental Engineering</option>
+            <option value="Computer Science Engineering">Computer Science Engineering</option>
+            <option value="CSE (Data Science)">CSE (Data Science)</option>
+            <option value="Electrical Engineering">Electrical Engineering</option>
+            <option value="Electrical and Computer Engineering">Electrical and Computer Engineering</option>
+            <option value="Mechanical Engineering">Mechanical Engineering</option>
+            <option value="Mechanical Mechatronics Engineering">Mechanical Mechatronics Engineering</option>
             <option value="Other">Other</option>
           </select>
           <select id="enrollCourse" style="padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:#090e1a; color:var(--text);">
@@ -4289,13 +4294,18 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
         <label for="sBranch">Branch *</label>
         <select id="sBranch">
           <option value="">-- Select Branch --</option>
-          <option value="CSE">CSE</option>
-          <option value="AI & ML">AI &amp; ML</option>
-          <option value="IT">IT</option>
-          <option value="ECE">ECE</option>
-          <option value="EEE">EEE</option>
-          <option value="Mechanical">Mechanical</option>
-          <option value="Civil">Civil</option>
+          <option value="Aeronautical Engineering">Aeronautical Engineering</option>
+          <option value="Aircraft Maintenance Engineering">Aircraft Maintenance Engineering</option>
+          <option value="Agriculture Engineering">Agriculture Engineering</option>
+          <option value="Food Engineering">Food Engineering</option>
+          <option value="Civil Engineering">Civil Engineering</option>
+          <option value="Civil and Environmental Engineering">Civil and Environmental Engineering</option>
+          <option value="Computer Science Engineering">Computer Science Engineering</option>
+          <option value="CSE (Data Science)">CSE (Data Science)</option>
+          <option value="Electrical Engineering">Electrical Engineering</option>
+          <option value="Electrical and Computer Engineering">Electrical and Computer Engineering</option>
+          <option value="Mechanical Engineering">Mechanical Engineering</option>
+          <option value="Mechanical Mechatronics Engineering">Mechanical Mechatronics Engineering</option>
           <option value="Other">Other</option>
         </select>
       </div>
