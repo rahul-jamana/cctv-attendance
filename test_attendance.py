@@ -1098,6 +1098,30 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
                 self.assertEqual(len(captured_payloads), 1)
                 self.assertEqual(captured_payloads[0]["payload"]["type"], "sync_all")
 
+    def test_multi_angle_templates_prevent_dilution_and_match_distant_faces(self) -> None:
+        front = _unit_vec(1)
+        left = _unit_vec(2)
+        right = _unit_vec(3)
+        down = _unit_vec(4)
+        frames = [front] * 3 + [left] * 3 + [right] * 3 + [down] * 3
+        tpl = core.build_multi_angle_templates(frames, group_size=3)
+        self.assertIsNotNone(tpl)
+        assert tpl is not None
+        self.assertEqual(tpl.shape, (4, 512))
+
+        name_front, score_front = core._find_best_match(front, {"StudentA": tpl}, 0.36)
+        self.assertEqual(name_front, "StudentA")
+        self.assertGreater(score_front, 0.99)
+
+        name_left, score_left = core._find_best_match(left, {"StudentA": tpl}, 0.36)
+        self.assertEqual(name_left, "StudentA")
+        self.assertGreater(score_left, 0.99)
+
+        # Distant small face threshold relaxes slightly
+        self.assertAlmostEqual(
+            core._effective_similarity_threshold((0, 0, 40, 40), 0.36), 0.30
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

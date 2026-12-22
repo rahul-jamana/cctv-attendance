@@ -1172,7 +1172,7 @@ async def enroll_frame(
                 "bbox": bbox,
             }
 
-        template = core.average_normalized_embedding(buf)
+        template = core.build_multi_angle_templates(buf, group_size=3)
         state.enroll_buffers.pop(clean_name, None)
         best_entry = state.enroll_best_frames.pop(clean_name, None)
         if template is None:

@@ -1146,10 +1146,11 @@ def load_embeddings(filepath: str = EMBEDDINGS_FILE) -> dict[str, np.ndarray]:
         )
         return {}
 
-    return {
-        str(name): np.asarray(emb, dtype=np.float32).flatten()
-        for name, emb in data.items()
-    }
+    out: dict[str, np.ndarray] = {}
+    for name, emb in data.items():
+        arr = np.asarray(emb, dtype=np.float32)
+        out[str(name)] = arr if arr.ndim == 2 else arr.flatten()
+    return out
 
 
 def save_embeddings(
@@ -1194,7 +1195,13 @@ def _find_best_match(
     best_score = -1.0
 
     for enrolled_name, template_emb in db.items():
-        score = compute_similarity(embedding, template_emb)
+        if isinstance(template_emb, np.ndarray) and template_emb.ndim == 2:
+            score = max(
+                (compute_similarity(embedding, row) for row in template_emb),
+                default=-1.0,
+            )
+        else:
+            score = compute_similarity(embedding, template_emb)
         if score > best_score:
             best_score = score
             best_name = enrolled_name
@@ -1215,6 +1222,40 @@ def average_normalized_embedding(
     if norm == 0.0:
         return None
     return (mean_embedding / norm).astype(np.float32)
+
+
+def build_multi_angle_templates(
+    embeddings: list[np.ndarray],
+    group_size: int = 3,
+) -> np.ndarray | None:
+    """Build per-angle normalized templates ``(K, 512)`` to prevent angle dilution."""
+    if not embeddings:
+        return None
+    if len(embeddings) <= group_size:
+        return average_normalized_embedding(embeddings)
+    rows: list[np.ndarray] = []
+    for idx in range(0, len(embeddings), group_size):
+        chunk_tpl = average_normalized_embedding(embeddings[idx : idx + group_size])
+        if chunk_tpl is not None:
+            rows.append(chunk_tpl)
+    if not rows:
+        return None
+    if len(rows) == 1:
+        return rows[0]
+    return np.stack(rows, axis=0).astype(np.float32)
+
+
+def _effective_similarity_threshold(
+    bbox_xyxy: tuple[int, int, int, int],
+    base_threshold: float,
+) -> float:
+    """Slightly relax cosine threshold for small/distant CCTV faces."""
+    face_dim = max(bbox_xyxy[2] - bbox_xyxy[0], bbox_xyxy[3] - bbox_xyxy[1])
+    if face_dim < 55:
+        return max(0.28, float(base_threshold) - 0.06)
+    if face_dim < 75:
+        return max(0.32, float(base_threshold) - 0.03)
+    return float(base_threshold)
 
 
 def _effective_liveness_threshold(
@@ -1274,12 +1315,17 @@ def process_attendance_frame(
             emb = _extract_embedding(face)
             if emb is None:
                 continue
-            matched_name, best_score = _find_best_match(emb, db, threshold)
             clamped_bbox = _clamp_bbox(face.bbox, frame.shape)
             if (clamped_bbox[2] - clamped_bbox[0]) < 16 or (
                 clamped_bbox[3] - clamped_bbox[1]
             ) < 16:
                 continue
+            effective_sim_thresh = _effective_similarity_threshold(
+                clamped_bbox, threshold
+            )
+            matched_name, best_score = _find_best_match(
+                emb, db, effective_sim_thresh
+            )
 
             if require_liveness and detector is not None:
                 effective_liv_thresh = _effective_liveness_threshold(
