@@ -4367,110 +4367,137 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
   <div class="form-container">
     <div class="gov-header">
       <h1>Student Face Registration Form</h1>
-      <p>Fill your details below and complete the 4-angle face scan</p>
+      <p id="headerSub">Step 1 of 2: Fill your student details</p>
     </div>
 
     <div class="form-body">
-      <div class="field">
-        <label for="sName">Full Name *</label>
-        <input type="text" id="sName" placeholder="Enter your full name" required />
-      </div>
-      <div class="field">
-        <label for="sRoll">Roll Number *</label>
-        <input type="text" id="sRoll" placeholder="Enter your roll number" required />
-      </div>
-      <div class="field">
-        <label for="sDob">Date of Birth *</label>
-        <input type="date" id="sDob" required />
-      </div>
-      <div class="field">
-        <label for="sHostel">Hostel Name</label>
-        <input type="text" id="sHostel" placeholder="Hostel name or Day Scholar" />
-      </div>
-      <div class="field">
-        <label for="sBranch">Branch *</label>
-        <select id="sBranch">
-          <option value="">-- Select Branch --</option>
-          <option value="Aeronautical Engineering">Aeronautical Engineering</option>
-          <option value="Aircraft Maintenance Engineering">Aircraft Maintenance Engineering</option>
-          <option value="Agriculture Engineering">Agriculture Engineering</option>
-          <option value="Food Engineering">Food Engineering</option>
-          <option value="Civil Engineering">Civil Engineering</option>
-          <option value="Civil and Environmental Engineering">Civil and Environmental Engineering</option>
-          <option value="Computer Science Engineering">Computer Science Engineering</option>
-          <option value="CSE (Data Science)">CSE (Data Science)</option>
-          <option value="Electrical Engineering">Electrical Engineering</option>
-          <option value="Electrical and Computer Engineering">Electrical and Computer Engineering</option>
-          <option value="Mechanical Engineering">Mechanical Engineering</option>
-          <option value="Mechanical Mechatronics Engineering">Mechanical Mechatronics Engineering</option>
-          <option value="Other">Other</option>
-        </select>
-      </div>
-      <div class="field">
-        <label for="sCourse">Course *</label>
-        <select id="sCourse">
-          <option value="">-- Select Course --</option>
-          <option value="B.Tech">B.Tech</option>
-          <option value="MBA">MBA</option>
-          <option value="Diploma">Diploma</option>
-        </select>
+      <div id="step1Form">
+        <div class="field">
+          <label for="sName">Full Name *</label>
+          <input type="text" id="sName" placeholder="Enter your full name" required />
+        </div>
+        <div class="field">
+          <label for="sRoll">Roll Number *</label>
+          <input type="text" id="sRoll" placeholder="Enter your roll number" required />
+        </div>
+        <div class="field">
+          <label for="sDob">Date of Birth *</label>
+          <input type="date" id="sDob" required />
+        </div>
+        <div class="field">
+          <label for="sHostel">Hostel Name</label>
+          <input type="text" id="sHostel" placeholder="Hostel name or Day Scholar" />
+        </div>
+        <div class="field">
+          <label for="sBranch">Branch *</label>
+          <select id="sBranch">
+            <option value="">-- Select Branch --</option>
+            <option value="Aeronautical Engineering">Aeronautical Engineering</option>
+            <option value="Aircraft Maintenance Engineering">Aircraft Maintenance Engineering</option>
+            <option value="Agriculture Engineering">Agriculture Engineering</option>
+            <option value="Food Engineering">Food Engineering</option>
+            <option value="Civil Engineering">Civil Engineering</option>
+            <option value="Civil and Environmental Engineering">Civil and Environmental Engineering</option>
+            <option value="Computer Science Engineering">Computer Science Engineering</option>
+            <option value="CSE (Data Science)">CSE (Data Science)</option>
+            <option value="Electrical Engineering">Electrical Engineering</option>
+            <option value="Electrical and Computer Engineering">Electrical and Computer Engineering</option>
+            <option value="Mechanical Engineering">Mechanical Engineering</option>
+            <option value="Mechanical Mechatronics Engineering">Mechanical Mechatronics Engineering</option>
+            <option value="Other">Other</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="sCourse">Course *</label>
+          <select id="sCourse">
+            <option value="">-- Select Course --</option>
+            <option value="B.Tech">B.Tech</option>
+            <option value="MBA">MBA</option>
+            <option value="Diploma">Diploma</option>
+          </select>
+        </div>
+
+        <div class="status-msg" id="sFormError" style="color:#dc2626; font-weight:600;"></div>
+
+        <div class="btn-row">
+          <button type="button" class="btn-black" id="btnNextStep">Next &rarr;</button>
+        </div>
       </div>
 
-      <div style="margin-bottom:14px; padding:12px 14px; border:1px solid #888888; background:#fafafa; border-radius:4px; font-size:0.84rem; line-height:1.55;">
-        <strong>Instructions for Best Face Registration:</strong>
-        <ul style="margin:6px 0 0 18px; padding:0;">
-          <li><strong>Clean Background &amp; Single Person:</strong> Stand in front of a plain wall/background. <b>Only 1 face</b> must be in the camera (no other people behind you).</li>
-          <li><strong>Good Lighting:</strong> Face towards light (do not stand with a bright window behind you). Remove mask, cap, or sunglasses.</li>
-          <li><strong>4 Quick Angles:</strong> Hold phone steady at eye level (40–60 cm) and follow: Straight → Left → Right → Slightly Down.</li>
-          <li><strong>One-Time Only:</strong> Double registration (same name, roll number, or face) is blocked.</li>
-        </ul>
+      <div id="step2Camera" style="display:none;">
+        <div style="margin-bottom:12px; padding:12px 14px; border:1px solid #888888; background:#fafafa; border-radius:4px; font-size:0.84rem; line-height:1.55;">
+          <strong>Instructions for Best Face Registration:</strong>
+          <ul style="margin:6px 0 0 18px; padding:0;">
+            <li><strong>Clean Background &amp; Single Person:</strong> Plain wall/background, <b>only 1 face</b> in camera.</li>
+            <li><strong>Good Lighting:</strong> Face towards light. Remove mask, cap, or sunglasses.</li>
+            <li><strong>4 Quick Angles:</strong> Hold steady at eye level (40–60 cm): Straight → Left → Right → Down.</li>
+          </ul>
+        </div>
+
+        <div class="step-banner" id="stepBanner" style="display:block;">Step 1/4: Look Straight at Camera</div>
+
+        <div class="cam-box" id="camBox" style="display:block;">
+          <video id="sVideo" autoplay playsinline muted></video>
+          <canvas id="sCanvas"></canvas>
+        </div>
+
+        <div class="prog-wrap" id="progWrap" style="display:block;">
+          <div class="prog-fill" id="progFill"></div>
+        </div>
+
+        <div class="status-msg" id="sStatus">Starting camera...</div>
+
+        <div class="btn-row">
+          <button type="button" class="btn-outline" id="btnBackStep">&larr; Back</button>
+          <button type="button" class="btn-black" id="btnRetryScan" style="display:none;">Retry Face Scan</button>
+        </div>
       </div>
 
-      <div class="btn-row">
-        <button type="button" class="btn-black" id="btnStartScan">Start Face Scan (4 Angles)</button>
-        <button type="button" class="btn-outline" id="btnCancelScan" disabled>Cancel</button>
+      <div id="step3Thanks" style="display:none; text-align:center; padding:18px 8px;">
+        <div style="font-size:2.2rem; margin-bottom:8px;">&#10004;</div>
+        <h2 style="margin:0 0 8px; font-size:1.3rem;">Thank You!</h2>
+        <p style="margin:0 0 14px; color:#333333;">Your student profile and 4-angle face scan have been registered successfully.</p>
+        <div class="success-box" id="successBox" style="display:block; text-align:left;"></div>
+        <p class="status-msg" id="redirectMsg" style="margin-top:12px;">Returning to home page in 4 seconds...</p>
+        <div class="btn-row" style="margin-top:12px;">
+          <button type="button" class="btn-black" id="btnDoneHome">Back to Home</button>
+        </div>
       </div>
-
-      <div class="step-banner" id="stepBanner">Step 1/4: Look Straight at Camera</div>
-
-      <div class="cam-box" id="camBox">
-        <video id="sVideo" autoplay playsinline muted></video>
-        <canvas id="sCanvas"></canvas>
-      </div>
-
-      <div class="prog-wrap" id="progWrap">
-        <div class="prog-fill" id="progFill"></div>
-      </div>
-
-      <div class="status-msg" id="sStatus">Fill all required (*) fields and click Start Face Scan.</div>
-
-      <div class="success-box" id="successBox"></div>
     </div>
   </div>
 
   <script>
+    const headerSub = document.getElementById("headerSub");
+    const step1Form = document.getElementById("step1Form");
+    const step2Camera = document.getElementById("step2Camera");
+    const step3Thanks = document.getElementById("step3Thanks");
+
     const sName = document.getElementById("sName");
     const sRoll = document.getElementById("sRoll");
     const sDob = document.getElementById("sDob");
     const sHostel = document.getElementById("sHostel");
     const sBranch = document.getElementById("sBranch");
     const sCourse = document.getElementById("sCourse");
-    const btnStartScan = document.getElementById("btnStartScan");
-    const btnCancelScan = document.getElementById("btnCancelScan");
+    const sFormError = document.getElementById("sFormError");
+
+    const btnNextStep = document.getElementById("btnNextStep");
+    const btnBackStep = document.getElementById("btnBackStep");
+    const btnRetryScan = document.getElementById("btnRetryScan");
+    const btnDoneHome = document.getElementById("btnDoneHome");
     const stepBanner = document.getElementById("stepBanner");
-    const camBox = document.getElementById("camBox");
     const sVideo = document.getElementById("sVideo");
     const sCanvas = document.getElementById("sCanvas");
     const sCtx = sCanvas.getContext("2d");
-    const progWrap = document.getElementById("progWrap");
     const progFill = document.getElementById("progFill");
     const sStatus = document.getElementById("sStatus");
     const successBox = document.getElementById("successBox");
+    const redirectMsg = document.getElementById("redirectMsg");
     const offCanvas = document.createElement("canvas");
     const offCtx = offCanvas.getContext("2d");
 
     let stream = null;
     let running = false;
+    let redirectTimer = null;
 
     function angleText(n) {
       if (n < 3) return "Step 1/4: Look Straight at Camera";
@@ -4501,37 +4528,41 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
         stream = null;
       }
       sVideo.srcObject = null;
-      camBox.style.display = "none";
-      btnStartScan.disabled = false;
-      btnCancelScan.disabled = true;
       if (cancelled) {
         await fetch("/api/enroll/cancel", { method: "POST" }).catch(() => {});
-        stepBanner.style.display = "none";
-        progWrap.style.display = "none";
       }
     }
 
-    btnCancelScan.onclick = async () => {
-      await stopScan(true);
-      sStatus.textContent = "Registration cancelled.";
-    };
+    function goHomeForm() {
+      if (redirectTimer) {
+        clearInterval(redirectTimer);
+        redirectTimer = null;
+      }
+      window.location.href = "/student-register";
+    }
 
-    btnStartScan.onclick = async () => {
+    async function startCameraScan() {
       const name = sName.value.trim();
       const roll = sRoll.value.trim();
       const dob = sDob.value.trim();
       const branch = sBranch.value.trim();
       const course = sCourse.value.trim();
-      if (!name || !roll || !dob || !branch || !course) {
-        sStatus.textContent = "Please fill Name, Roll Number, Date of Birth, Branch, and Course.";
-        return;
-      }
+
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        sStatus.style.color = "#dc2626";
         sStatus.textContent = "Camera is not supported in this browser or requires HTTPS.";
+        btnRetryScan.style.display = "inline-block";
         return;
       }
+
       await stopScan(true);
-      successBox.style.display = "none";
+      btnRetryScan.style.display = "none";
+      progFill.style.width = "0%";
+      stepBanner.textContent = angleText(0);
+      sStatus.style.color = "#222222";
+      sStatus.style.fontWeight = "400";
+      sStatus.textContent = "Starting front camera...";
+
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
@@ -4540,14 +4571,7 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
         sVideo.srcObject = stream;
         await sVideo.play();
         running = true;
-        btnStartScan.disabled = true;
-        btnCancelScan.disabled = false;
-        camBox.style.display = "block";
-        stepBanner.style.display = "block";
-        progWrap.style.display = "block";
-        progFill.style.width = "0%";
-        stepBanner.textContent = angleText(0);
-        sStatus.textContent = "Hold steady and follow the angle steps...";
+        sStatus.textContent = "Hold steady and follow the 4 angle steps...";
 
         let isFirst = true;
         const target = 12;
@@ -4582,6 +4606,7 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
 
           if (data.status === "no_face") {
             sCtx.clearRect(0, 0, sCanvas.width, sCanvas.height);
+            sStatus.style.color = "#222222";
             sStatus.textContent = `Face not clear (${cap}/${target}) — look at the camera.`;
           } else if (data.status === "multiple_faces") {
             sCtx.clearRect(0, 0, sCanvas.width, sCanvas.height);
@@ -4596,10 +4621,12 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
             sStatus.style.color = "#dc2626";
             sStatus.style.fontWeight = "700";
             sStatus.textContent = data.detail || "Already registered! Double registration is not allowed.";
+            btnRetryScan.style.display = "inline-block";
             await stopScan(true);
             break;
           } else if (data.status === "spoof_detected") {
             drawFaceBox(data.bbox, data.frame_width, data.frame_height, "#dc2626");
+            sStatus.style.color = "#dc2626";
             sStatus.textContent = "Photo/screen proxy blocked. Please use your real face.";
           } else if (data.status === "capturing") {
             sStatus.style.color = "#222222";
@@ -4607,23 +4634,61 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
             stepBanner.textContent = angleText(cap);
             sStatus.textContent = `${angleText(cap)} (${cap}/${target})`;
           } else if (data.status === "complete") {
-            drawFaceBox(data.bbox, data.frame_width, data.frame_height, "#16a34a");
-            stepBanner.textContent = "Registration Complete!";
-            sStatus.textContent = "Your face and details have been saved.";
-            successBox.style.display = "block";
-            successBox.innerHTML =
-              `<strong>Registration Successful!</strong><br>` +
-              `Name: ${name}<br>Roll Number: ${roll}<br>Branch: ${branch} | Course: ${course}`;
             await stopScan(false);
+            step2Camera.style.display = "none";
+            step3Thanks.style.display = "block";
+            headerSub.textContent = "Registration Complete";
+            successBox.innerHTML =
+              `<strong>Student Details Saved:</strong><br>` +
+              `Name: ${name}<br>Roll Number: ${roll}<br>Branch: ${branch}<br>Course: ${course}`;
+            let secs = 4;
+            redirectMsg.textContent = `Returning to home page in ${secs} seconds...`;
+            redirectTimer = setInterval(() => {
+              secs -= 1;
+              if (secs <= 0) {
+                goHomeForm();
+              } else {
+                redirectMsg.textContent = `Returning to home page in ${secs} seconds...`;
+              }
+            }, 1000);
             break;
           }
           await new Promise((r) => setTimeout(r, 120));
         }
       } catch (err) {
+        sStatus.style.color = "#dc2626";
         sStatus.textContent = `Camera error: ${err.message}`;
+        btnRetryScan.style.display = "inline-block";
         await stopScan(true);
       }
+    }
+
+    btnNextStep.onclick = () => {
+      const name = sName.value.trim();
+      const roll = sRoll.value.trim();
+      const dob = sDob.value.trim();
+      const branch = sBranch.value.trim();
+      const course = sCourse.value.trim();
+      if (!name || !roll || !dob || !branch || !course) {
+        sFormError.textContent = "Please fill Name, Roll Number, Date of Birth, Branch, and Course.";
+        return;
+      }
+      sFormError.textContent = "";
+      step1Form.style.display = "none";
+      step2Camera.style.display = "block";
+      headerSub.textContent = "Step 2 of 2: 4-Angle Face Scan";
+      startCameraScan();
     };
+
+    btnBackStep.onclick = async () => {
+      await stopScan(true);
+      step2Camera.style.display = "none";
+      step1Form.style.display = "block";
+      headerSub.textContent = "Step 1 of 2: Fill your student details";
+    };
+
+    btnRetryScan.onclick = startCameraScan;
+    btnDoneHome.onclick = goHomeForm;
   </script>
 </body>
 </html>
