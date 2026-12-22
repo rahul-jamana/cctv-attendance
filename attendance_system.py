@@ -1255,9 +1255,9 @@ def _effective_similarity_threshold(
     """Slightly relax cosine threshold for small/distant CCTV faces."""
     face_dim = max(bbox_xyxy[2] - bbox_xyxy[0], bbox_xyxy[3] - bbox_xyxy[1])
     if face_dim < 55:
-        return max(0.28, float(base_threshold) - 0.06)
+        return min(0.34, max(0.28, float(base_threshold) - 0.06))
     if face_dim < 75:
-        return max(0.32, float(base_threshold) - 0.03)
+        return min(0.38, max(0.32, float(base_threshold) - 0.03))
     return float(base_threshold)
 
 

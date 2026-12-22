@@ -141,7 +141,7 @@ class AttendanceWebState:
         self.liveness_threshold = float(
             saved.get("liveness_threshold", core.LIVENESS_THRESHOLD)
         )
-        self.det_size = int(saved.get("det_size", 640))
+        self.det_size = int(saved.get("det_size", 960))
         if core.CAMERA_SOURCE_ENV:
             self.camera_source: int | str = core.CAMERA_SOURCE
         elif "camera_source" in saved:

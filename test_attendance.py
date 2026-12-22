@@ -1127,9 +1127,12 @@ class TestWebDashboardApiAntiProxy(unittest.TestCase):
         self.assertEqual(name_left, "StudentA")
         self.assertGreater(score_left, 0.99)
 
-        # Distant small face threshold relaxes slightly
+        # Distant small face threshold relaxes slightly and caps high sliders
         self.assertAlmostEqual(
             core._effective_similarity_threshold((0, 0, 40, 40), 0.36), 0.30
+        )
+        self.assertLessEqual(
+            core._effective_similarity_threshold((0, 0, 40, 40), 0.60), 0.34
         )
 
 
