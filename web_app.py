@@ -2675,13 +2675,8 @@ __BASE_CSS__
           <select id="enrollCourse" style="padding:10px 12px; border-radius:8px; border:1px solid var(--border); background:#090e1a; color:var(--text);">
             <option value="">Select Course</option>
             <option value="B.Tech">B.Tech</option>
-            <option value="M.Tech">M.Tech</option>
-            <option value="BCA">BCA</option>
-            <option value="MCA">MCA</option>
-            <option value="B.Sc">B.Sc</option>
-            <option value="Diploma">Diploma</option>
             <option value="MBA">MBA</option>
-            <option value="Other">Other</option>
+            <option value="Diploma">Diploma</option>
           </select>
         </div>
 
@@ -4416,13 +4411,8 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
         <select id="sCourse">
           <option value="">-- Select Course --</option>
           <option value="B.Tech">B.Tech</option>
-          <option value="M.Tech">M.Tech</option>
-          <option value="BCA">BCA</option>
-          <option value="MCA">MCA</option>
-          <option value="B.Sc">B.Sc</option>
-          <option value="Diploma">Diploma</option>
           <option value="MBA">MBA</option>
-          <option value="Other">Other</option>
+          <option value="Diploma">Diploma</option>
         </select>
       </div>
 
