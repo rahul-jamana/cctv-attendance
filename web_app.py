@@ -89,6 +89,7 @@ class AttendanceWebState:
         self.lock = threading.RLock()
         self.infer_lock = threading.Lock()
         self.face_app = None
+        self.enroll_face_app = None
         self.liveness_detector = None
         self.embeddings_path = embeddings_path
         self.attendance_path = attendance_path
@@ -182,6 +183,16 @@ class AttendanceWebState:
                     det_size=(self.det_size, self.det_size)
                 )
             return self.face_app
+
+    def get_enroll_face_app(self):
+        """Return a fast 480px FaceAnalysis for mobile/webcam registration."""
+        with self.lock:
+            # Preserve test stubs injected via ``state.face_app = fake_app``.
+            if self.face_app is not None and not hasattr(self.face_app, "prepare"):
+                return self.face_app
+            if self.enroll_face_app is None:
+                self.enroll_face_app = core.create_face_app(det_size=(480, 480))
+            return self.enroll_face_app
 
     def get_liveness_detector(self):
         """Lazily initialize MiniFASNet anti-spoofing once per process."""
@@ -486,7 +497,11 @@ def get_student_photo(student_id: str) -> Response:
     if not os.path.exists(photo_path):
         raise HTTPException(status_code=404, detail="Student photo not found.")
     with open(photo_path, "rb") as f:
-        return Response(content=f.read(), media_type="image/jpeg")
+        return Response(
+            content=f.read(),
+            media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
 
 
 def _sync_student_async(student_rec: dict[str, object]) -> None:
@@ -1017,7 +1032,7 @@ def _find_duplicate_registration(
 async def enroll_frame(
     name: Annotated[str, Form()],
     file: Annotated[UploadFile, File()],
-    target_frames: Annotated[int, Form()] = 12,
+    target_frames: Annotated[int, Form()] = 8,
     reset: Annotated[bool, Form()] = False,
     check_liveness: Annotated[bool, Form()] = True,
     roll_number: Annotated[str, Form()] = "",
@@ -1035,11 +1050,12 @@ async def enroll_frame(
     target_frames = max(1, min(30, int(target_frames)))
     raw = await file.read()
     frame = _decode_uploaded_image(raw)
-    face_app = state.get_face_app()
+    face_app = state.get_enroll_face_app()
+    with state.lock:
+        liv_enabled = state.liveness_enabled
+        liv_thresh = state.liveness_threshold
     liveness_detector = (
-        state.get_liveness_detector()
-        if (check_liveness and state.liveness_enabled)
-        else None
+        state.get_liveness_detector() if (check_liveness and liv_enabled) else None
     )
 
     with state.lock:
@@ -1065,53 +1081,56 @@ async def enroll_frame(
                 "frame_height": frame.shape[0],
                 "bbox": None,
             }
+        cur_captured = len(state.enroll_buffers.get(clean_name, []))
 
-        buf = state.enroll_buffers.setdefault(clean_name, [])
+    # Run AI inference outside state.lock so /api/state and /students stay instant.
+    with state.infer_lock:
         faces = face_app.get(frame)
-        height, width = frame.shape[:2]
+    height, width = frame.shape[:2]
 
-        if not faces:
-            return {
-                "status": "no_face",
-                "name": clean_name,
-                "captured": len(buf),
-                "target": target_frames,
-                "frame_width": width,
-                "frame_height": height,
-                "bbox": None,
-            }
+    if not faces:
+        return {
+            "status": "no_face",
+            "name": clean_name,
+            "captured": cur_captured,
+            "target": target_frames,
+            "frame_width": width,
+            "frame_height": height,
+            "bbox": None,
+        }
 
-        if len(faces) > 1:
-            return {
-                "status": "multiple_faces",
-                "detail": "Multiple faces detected! Only 1 person should be in the camera frame.",
-                "name": clean_name,
-                "captured": len(buf),
-                "target": target_frames,
-                "frame_width": width,
-                "frame_height": height,
-                "bbox": None,
-            }
+    if len(faces) > 1:
+        return {
+            "status": "multiple_faces",
+            "detail": "Multiple faces detected! Only 1 person should be in the camera frame.",
+            "name": clean_name,
+            "captured": cur_captured,
+            "target": target_frames,
+            "frame_width": width,
+            "frame_height": height,
+            "bbox": None,
+        }
 
-        largest_face = faces[0]
-        bbox = list(core._clamp_bbox(largest_face.bbox, frame.shape))
-        if target_frames > 1 and min(bbox[2] - bbox[0], bbox[3] - bbox[1]) < 60:
-            return {
-                "status": "too_far",
-                "detail": "Face is too small/far — move closer to the camera.",
-                "name": clean_name,
-                "captured": len(buf),
-                "target": target_frames,
-                "frame_width": width,
-                "frame_height": height,
-                "bbox": bbox,
-            }
+    largest_face = faces[0]
+    bbox = list(core._clamp_bbox(largest_face.bbox, frame.shape))
+    if target_frames > 1 and min(bbox[2] - bbox[0], bbox[3] - bbox[1]) < 45:
+        return {
+            "status": "too_far",
+            "detail": "Face is too small/far — move closer to the camera.",
+            "name": clean_name,
+            "captured": cur_captured,
+            "target": target_frames,
+            "frame_width": width,
+            "frame_height": height,
+            "bbox": bbox,
+        }
 
-        if liveness_detector is not None and state.liveness_enabled:
-            live_info = liveness_detector.predict(
-                frame, largest_face.bbox, threshold=state.liveness_threshold
-            )
-            if not live_info["is_real"]:
+    if liveness_detector is not None and liv_enabled:
+        live_info = liveness_detector.predict(
+            frame, largest_face.bbox, threshold=liv_thresh
+        )
+        if not live_info["is_real"]:
+            with state.lock:
                 _record_spoof_events(
                     [
                         {
@@ -1123,20 +1142,24 @@ async def enroll_frame(
                         }
                     ]
                 )
-                return {
-                    "status": "spoof_detected",
-                    "name": clean_name,
-                    "captured": len(buf),
-                    "target": target_frames,
-                    "frame_width": width,
-                    "frame_height": height,
-                    "bbox": bbox,
-                    "liveness_score": live_info["liveness_score"],
-                    "spoof_type": live_info["spoof_type"],
-                    "spoof_blocked_count": state.spoof_blocked_count,
-                }
+                spoof_cnt = state.spoof_blocked_count
+            return {
+                "status": "spoof_detected",
+                "name": clean_name,
+                "captured": cur_captured,
+                "target": target_frames,
+                "frame_width": width,
+                "frame_height": height,
+                "bbox": bbox,
+                "liveness_score": live_info["liveness_score"],
+                "spoof_type": live_info["spoof_type"],
+                "spoof_blocked_count": spoof_cnt,
+            }
 
-        emb = core._extract_embedding(largest_face)
+    emb = core._extract_embedding(largest_face)
+    with state.lock:
+        emb_db = core.load_embeddings(state.embeddings_path)
+        students_db = core.load_students_db(state.students_db_path)
         if emb is not None:
             face_dup = _find_duplicate_registration(
                 clean_name, roll_number, emb, emb_db, students_db
@@ -1154,11 +1177,14 @@ async def enroll_frame(
                     "frame_height": height,
                     "bbox": bbox,
                 }
+            buf = state.enroll_buffers.setdefault(clean_name, [])
             buf.append(emb)
             area = float((bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
             prev_best = state.enroll_best_frames.get(clean_name)
             if prev_best is None or area > prev_best[0]:
                 state.enroll_best_frames[clean_name] = (area, frame.copy(), bbox)
+        else:
+            buf = state.enroll_buffers.setdefault(clean_name, [])
 
         captured = len(buf)
         if captured < target_frames:
@@ -1172,7 +1198,8 @@ async def enroll_frame(
                 "bbox": bbox,
             }
 
-        template = core.build_multi_angle_templates(buf, group_size=3)
+        grp = max(1, target_frames // 4) if target_frames >= 4 else target_frames
+        template = core.build_multi_angle_templates(buf, group_size=grp)
         state.enroll_buffers.pop(clean_name, None)
         best_entry = state.enroll_best_frames.pop(clean_name, None)
         if template is None:
@@ -1180,9 +1207,8 @@ async def enroll_frame(
                 status_code=422, detail="Failed to compute face embedding."
             )
 
-        db = core.load_embeddings(state.embeddings_path)
-        db[clean_name] = template
-        core.save_embeddings(db, state.embeddings_path)
+        emb_db[clean_name] = template
+        core.save_embeddings(emb_db, state.embeddings_path)
 
         best_frame = best_entry[1] if best_entry is not None else frame
         best_bbox = best_entry[2] if best_entry is not None else bbox
@@ -1210,7 +1236,7 @@ async def enroll_frame(
             "frame_width": width,
             "frame_height": height,
             "bbox": bbox,
-            "enrolled": sorted(db.keys()),
+            "enrolled": sorted(emb_db.keys()),
             "student": student_rec,
         }
 
@@ -1230,46 +1256,56 @@ async def attendance_frame(
 
     with state.lock:
         db = core.load_embeddings(state.embeddings_path)
-        if not db:
+        threshold = state.threshold
+        req_streak = state.consecutive_required
+        liv_enabled = state.liveness_enabled
+        liv_thresh = state.liveness_threshold
+        att_path = state.attendance_path
+        counts_copy = dict(state.consecutive_counts)
+        logged_copy = set(state.session_logged)
+
+    if not db:
+        with state.infer_lock:
             faces = face_app.get(frame)
-            detections = []
-            new_spoofs: list[dict[str, object]] = []
-            for face in faces or []:
-                if liveness_detector is not None:
-                    live_info = liveness_detector.predict(
-                        frame, face.bbox, threshold=state.liveness_threshold
-                    )
-                else:
-                    live_info = {
-                        "is_real": True,
-                        "liveness_score": 1.0,
-                        "spoof_type": "Disabled",
-                    }
-                is_real = bool(live_info["is_real"])
-                is_spoof = not is_real
-                if is_spoof:
-                    new_spoofs.append(
-                        {
-                            "time": time.strftime("%H:%M:%S"),
-                            "attempted_name": "Unknown",
-                            "similarity": 0.0,
-                            "liveness_score": live_info["liveness_score"],
-                            "spoof_type": live_info["spoof_type"],
-                        }
-                    )
-                detections.append(
+        detections = []
+        new_spoofs: list[dict[str, object]] = []
+        for face in faces or []:
+            if liveness_detector is not None:
+                live_info = liveness_detector.predict(
+                    frame, face.bbox, threshold=liv_thresh
+                )
+            else:
+                live_info = {
+                    "is_real": True,
+                    "liveness_score": 1.0,
+                    "spoof_type": "Disabled",
+                }
+            is_real = bool(live_info["is_real"])
+            is_spoof = not is_real
+            if is_spoof:
+                new_spoofs.append(
                     {
-                        "bbox": list(core._clamp_bbox(face.bbox, frame.shape)),
-                        "name": "Unknown (No profiles enrolled)",
-                        "score": 0.0,
-                        "streak": 0,
-                        "marked": False,
-                        "is_real": is_real,
-                        "spoof": is_spoof,
+                        "time": time.strftime("%H:%M:%S"),
+                        "attempted_name": "Unknown",
+                        "similarity": 0.0,
                         "liveness_score": live_info["liveness_score"],
                         "spoof_type": live_info["spoof_type"],
                     }
                 )
+            detections.append(
+                {
+                    "bbox": list(core._clamp_bbox(face.bbox, frame.shape)),
+                    "name": "Unknown (No profiles enrolled)",
+                    "score": 0.0,
+                    "streak": 0,
+                    "marked": False,
+                    "is_real": is_real,
+                    "spoof": is_spoof,
+                    "liveness_score": live_info["liveness_score"],
+                    "spoof_type": live_info["spoof_type"],
+                }
+            )
+        with state.lock:
             _record_spoof_events(new_spoofs)
             return {
                 "status": "empty_db",
@@ -1286,21 +1322,26 @@ async def attendance_frame(
                 "recent_spoofs": list(reversed(state.spoof_events[-10:])),
             }
 
-        new_spoofs = []
+    new_spoofs = []
+    with state.infer_lock:
         detections, newly_marked = core.process_attendance_frame(
             frame=frame,
             face_app=face_app,
             db=db,
-            consecutive_counts=state.consecutive_counts,
-            session_logged=state.session_logged,
-            threshold=state.threshold,
-            consecutive_required=state.consecutive_required,
-            attendance_path=state.attendance_path,
+            consecutive_counts=counts_copy,
+            session_logged=logged_copy,
+            threshold=threshold,
+            consecutive_required=req_streak,
+            attendance_path=att_path,
             liveness_detector=liveness_detector,
-            liveness_threshold=state.liveness_threshold,
-            require_liveness=state.liveness_enabled,
+            liveness_threshold=liv_thresh,
+            require_liveness=liv_enabled,
             spoof_events=new_spoofs,
         )
+    with state.lock:
+        state.consecutive_counts.clear()
+        state.consecutive_counts.update(counts_copy)
+        state.session_logged.update(newly_marked)
         _record_spoof_events(new_spoofs)
         _record_live_detections(detections)
         if newly_marked:
@@ -3091,7 +3132,7 @@ __BASE_CSS__
         setStatus(`Capturing 12 fast multi-angle frames for '${name}'...`);
 
         let isFirst = true;
-        const target = 12;
+        const target = 8;
         while (loopRunning && activeSource === "browser") {
           if (videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
             await new Promise((r) => setTimeout(r, 50));
@@ -4232,6 +4273,7 @@ __BASE_CSS__
         if (s.has_photo) {
           const img = document.createElement("img");
           img.className = "student-avatar";
+          img.loading = "lazy";
           img.src = `/api/students/${encodeURIComponent(s.id)}/photo?t=${encodeURIComponent(s.registered_at)}`;
           img.alt = s.name;
           card.appendChild(img);
@@ -4660,9 +4702,9 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
     let redirectTimer = null;
 
     function angleText(n) {
-      if (n < 3) return "Step 1/4: Look Straight at Camera";
-      if (n < 6) return "Step 2/4: Turn Slightly Left";
-      if (n < 9) return "Step 3/4: Turn Slightly Right";
+      if (n < 2) return "Step 1/4: Look Straight at Camera";
+      if (n < 4) return "Step 2/4: Turn Slightly Left";
+      if (n < 6) return "Step 3/4: Turn Slightly Right";
       return "Step 4/4: Tilt Slightly Down";
     }
 
@@ -4734,7 +4776,7 @@ STUDENT_REGISTER_UI_HTML = """<!DOCTYPE html>
         sStatus.textContent = "Hold steady and follow the 4 angle steps...";
 
         let isFirst = true;
-        const target = 12;
+        const target = 8;
         while (running) {
           if (!sVideo.videoWidth || !sVideo.videoHeight) {
             await new Promise((r) => setTimeout(r, 50));

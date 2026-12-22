@@ -616,9 +616,12 @@ def save_student_face_image(
         cy2 = min(h, y2 + pad_bot)
         if cx2 > cx1 and cy2 > cy1:
             crop = frame[cy1:cy2, cx1:cx2]
+    if crop.shape[1] > 320:
+        scale = 320.0 / float(crop.shape[1])
+        crop = cv2.resize(crop, (320, max(1, int(crop.shape[0] * scale))))
     filename = f"{safe_student_slug(student_key)}.jpg"
     dest = os.path.join(faces_dir, filename)
-    cv2.imwrite(dest, crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    cv2.imwrite(dest, crop, [cv2.IMWRITE_JPEG_QUALITY, 82])
     return filename
 
 
